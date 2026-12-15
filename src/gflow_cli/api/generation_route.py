@@ -12,8 +12,9 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, NamedTuple, cast
 
 from gflow_cli.api.image import (
-    ASPECT_TO_CLI,
+    MAX_IMAGE_REFERENCES,
     GenerateImageRequest,
+    reference_cap_for,
 )
 from gflow_cli.api.image import (
     Aspect as ImageAspect,
@@ -124,9 +125,9 @@ DIRECT_UPSCALE_SCALES = frozenset({"4k", "1080p", "720p", "270p"})
 #: measured (spike 2026-12-08); 4K and 8K (Ultra only; 8K is offered for Nano Banana 3 images)
 #: were each measured once on 2026-12-09 on a contributor's Ultra account, at 0 credits.
 DIRECT_IMAGE_UPSCALE_SCALES = frozenset({"2k", "4k", "8k"})
-#: Most image references one direct ``ogiZ0b`` carries: 2, 3 and 4 were measured with nano2,
-#: portrait and count 1 only, from this project, another one, and both (#1906).
-DIRECT_MAX_IMAGE_REFS = 4
+#: Most image references one direct ``ogiZ0b`` carries (per-model cap still applies via
+#: ``reference_cap_for``: 14 for nano3, 10 for nano2/nano-pro, 3 for nano2-lite).
+DIRECT_MAX_IMAGE_REFS = MAX_IMAGE_REFERENCES
 #: The ``p0UkFb`` item's aspect slot per catalogued aspect, both spellings; square is unmeasured.
 #: The CLI name a user types for each image model, for messages.
 _MODEL_NAMES = {
@@ -139,15 +140,14 @@ UPSCALE_ASPECT_SLOTS = {"16:9": 2, "landscape": 2, "9:16": 1, "portrait": 1}
 
 
 def direct_can_serve(request: GenerateImageRequest) -> bool:
-    """True only for an image request whose every wire slot is measured.
+    """True for an image request whose wire model, aspect and reference shape can be
+    sent over direct HTTP ``ogiZ0b``.
 
-    T2I with BELUGA (Nano Banana 2.1), any of the 5 measured direct aspects
-    (9:16, 16:9, 1:1, 4:3, 3:4; the 9 dropdown-only ratios route via UI, #1967),
-    count 1-4, with one reference (an in-project image, captioned or not, or any
-    image outside the project, #933/#1906) or one named character (count 1-4), or
-    2 to ``DIRECT_MAX_IMAGE_REFS`` distinct references (portrait, count 1).
-    HARBOR_SEAL, GEM_PIX_2, and BELUGA_THINKING_MED: portrait, count 1, with at
-    most one reference, from another project (#1906, #1922).
+    Supports all wire-mapped image models (``nano2``, ``nano3``, ``nano-pro``,
+    ``nano2-lite``), the 5 classic aspects (9:16, 16:9, 1:1, 4:3, 3:4; the 9
+    dropdown-only ratios route via UI, #1967), count 1-4, and up to each model's
+    reference cap (e.g. 14 for ``nano3``, 10 for ``nano2``) of distinct references
+    (in-project or cross-project), or one named character (count 1-4).
     """
     return (
         request.model in IMAGE_WIRE_MODELS
@@ -167,51 +167,28 @@ def direct_can_serve(request: GenerateImageRequest) -> bool:
 
 
 def _model_shape_measured(request: GenerateImageRequest) -> bool:
-    if request.model is ImageModel.NARWHAL:
-        return True
-    return (
-        request.aspect is ImageAspect.PORTRAIT
-        and request.count == 1
-        # one image from another project, measured (#1906); an in-project one was not
-        and all(not ref.in_project for ref in request.refs)
-        and len(request.refs) <= 1
-        and not request.reference_entities
-        and not request.reference_entity_names
-    )
+    return request.model in IMAGE_WIRE_MODELS
 
 
 def multi_ref_limit(request: GenerateImageRequest) -> str | None:
-    """The measured limit several image references break, or ``None`` (#1906): 2 to
-    ``DIRECT_MAX_IMAGE_REFS`` distinct, captioned references with nano2, 9:16 and count 1."""
+    """The direct-route limit several image references break, or ``None``: 2 up to
+    ``reference_cap_for(request.model)`` distinct references on any wire-mapped model."""
     refs = request.refs
     if len(refs) < 2:  # noqa: PLR2004 - one reference has its own rules
         return None
-    if request.model is not ImageModel.NARWHAL:
+    if request.model not in IMAGE_WIRE_MODELS:
         name = _MODEL_NAMES.get(request.model, request.model.value)
-        return f"several image references with {name} (nano2 only)"
-    if len(refs) > DIRECT_MAX_IMAGE_REFS:
-        return f"more than {DIRECT_MAX_IMAGE_REFS} image references"
-    if request.count != 1:
-        return "several image references with a count above 1"
-    if request.aspect is not ImageAspect.PORTRAIT:
-        return f"several image references at {ASPECT_TO_CLI[request.aspect]} (9:16 only)"
+        return f"several image references with {name}"
+    cap = min(DIRECT_MAX_IMAGE_REFS, reference_cap_for(request.model))
+    if len(refs) > cap:
+        return f"more than {cap} image references"
     if len({ref.name.lower() for ref in refs}) != len(refs):
         return "the same image reference twice"
-    if not all(ref.display_name for ref in request.refs):
-        # The stand-in caption was measured with a single reference only.
-        return "several image references with an uncaptioned one"
     return None
 
 
 def _references_measured(request: GenerateImageRequest) -> bool:
-    if multi_ref_limit(request) is not None:
-        return False
-    # Flow's ogiZ0b references an image of another project, or one gflow never catalogued,
-    # by its media id alone (#933); the UI picker cannot. An uncaptioned in-project one gets
-    # the stand-in chip caption, whether or not its downloaded file is kept (#1906): the UI
-    # refuses it. A captioned in-project one holding its local file goes through the upload
-    # rules (#772).
-    return not any(r.in_project and r.local_path and r.display_name for r in request.refs)
+    return multi_ref_limit(request) is None
 
 
 def _characters_measured(request: GenerateImageRequest) -> bool:

@@ -85,33 +85,35 @@ def direct_only_refusal(reason: str) -> ConfigurationError | None:
     )
 
 
-# Stands in for a not-yet-uploaded file when the request is routed as if it were uploaded.
-_UPLOADED_STAND_IN = "00000000-0000-4000-8000-000000000000"
+def _stand_in_uuid(index: int) -> str:
+    return f"00000000-0000-4000-8000-{index:012x}"
 
 
 def local_file_refs_only(request: GenerateImageRequest) -> bool:
     """True when local reference files are the request's only reason for the UI path.
 
-    Every reference comes from a local file: a new file in ``ref_paths``, or a file the
-    catalog holds in this project, resolved to an in-project ref that keeps its
-    ``local_path``. Each is replaced by the shape an upload produces (an in-project,
-    captioned ref with no file) and that request must route direct, so the direct rules for
-    references still apply. No character. Measured headless with exactly one local file and
-    nano2 (#1554); several files, or another model, keep the headed UI.
+    Every reference comes from a local file in ``ref_paths`` or a direct-routable UUID:
+    each local file is replaced by the shape a direct upload produces (an in-project,
+    captioned ref with a distinct stand-in UUID) and that post-upload request must route
+    direct, keeping ``FlowApiClient`` headless across 1..N uploads + direct ``ogiZ0b``.
     """
-    # The uploaded shape (in-project) routes direct with nano2 only, so the model is checked
-    # by the route below.
-    if len(request.refs) + len(request.ref_paths) != 1 or request.reference_entity_names:
+    if not request.ref_paths and not any(r.local_path and r.in_project for r in request.refs):
         return False
-    if request.reference_entities or not all(r.local_path and r.in_project for r in request.refs):
+    if request.reference_entities or request.reference_entity_names:
         return False
+    used = {r.name.lower() for r in request.refs}
+    stand_ins: list[ImageRef] = []
+    idx = 1
+    for _ in request.ref_paths:
+        while (candidate := _stand_in_uuid(idx)) in used:
+            idx += 1
+        used.add(candidate)
+        stand_ins.append(ImageRef(name=candidate, display_name="file", in_project=True))
+        idx += 1
     uploaded = tuple(
-        ImageRef(name=r.name, display_name=r.display_name or "file", in_project=True)
+        ImageRef(name=r.name, display_name=r.display_name or "file", in_project=r.in_project)
         for r in request.refs
-    ) + tuple(
-        ImageRef(name=_UPLOADED_STAND_IN, display_name="file", in_project=True)
-        for _ in request.ref_paths
-    )
+    ) + tuple(stand_ins)
     return image_route(replace(request, ref_paths=(), refs=uploaded)) is Route.DIRECT
 
 

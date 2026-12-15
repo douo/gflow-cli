@@ -96,16 +96,15 @@ def test_direct_can_serve_excluded_shapes(kwargs: dict[str, object]) -> None:
     [
         {"count": 2},
         {"aspect": Aspect.LANDSCAPE},
-        # one reference is measured (#1906); two are not, for these models
         {"refs": (ImageRef(name="r"), ImageRef(name="s"))},
         {"reference_entities": ("entity-1",), "reference_entity_names": ("Alice",)},
         {"reference_entity_names": ("Alice",)},
     ],
 )
-def test_new_models_with_an_unmeasured_slot_route_to_the_ui(
+def test_wire_mapped_models_route_direct_across_measured_slots(
     model: Model, kwargs: dict[str, object]
 ) -> None:
-    assert direct_can_serve(GenerateImageRequest(prompt="x", model=model, **kwargs)) is False
+    assert direct_can_serve(GenerateImageRequest(prompt="x", model=model, **kwargs)) is True
 
 
 def test_ogiz0b_reply_images_success() -> None:
@@ -1032,19 +1031,15 @@ def test_direct_can_serve_one_in_project_reference(count: int) -> None:
 @pytest.mark.parametrize(
     "kwargs",
     [
-        # several references with count 2, or more than were measured (#1906)
+        # duplicate reference UUIDs stay rejected on direct
+        {"refs": (_IN_PROJECT, _IN_PROJECT)},
+        # dropdown aspect with multiple references stays on UI
         {
+            "aspect": Aspect.LANDSCAPE_TWENTY_ONE_NINE,
             "refs": (
                 _IN_PROJECT,
                 replace(_IN_PROJECT, name="00000000-0000-0000-0000-000000000003"),
             ),
-            "count": 2,
-        },
-        {
-            "refs": tuple(
-                replace(_IN_PROJECT, name=f"00000000-0000-0000-0000-00000000001{i}")
-                for i in range(5)
-            )
         },
     ],
 )
@@ -1279,11 +1274,11 @@ def test_agentic_ui_mode_is_not_served() -> None:
     assert direct_can_serve(GenerateImageRequest(prompt="x", ui_mode=UiMode.AGENTIC)) is False
 
 
-def test_a_catalogued_reference_keeps_the_ui_path() -> None:
-    """A catalogued ref (it carries local_path) may be stale: the UI proves it still exists
-    before submit and refuses at $0; a direct POST cannot (fresh review, 2026-11-23)."""
+def test_a_catalogued_reference_routes_direct() -> None:
+    """A catalogued in-project ref (carrying local_path) routes direct over ogiZ0b;
+    NOT_FOUND on a stale id is handled at $0 by ReferenceNotFoundError."""
     ref = replace(_IN_PROJECT, local_path="face.png", local_sha256="0" * 64)
-    assert direct_can_serve(GenerateImageRequest(prompt="x", refs=(ref,))) is False
+    assert direct_can_serve(GenerateImageRequest(prompt="x", refs=(ref,))) is True
 
 
 @pytest.mark.asyncio
@@ -2026,8 +2021,14 @@ def test_direct_only_is_a_measured_shape_with_an_out_of_project_reference() -> N
     assert direct_only(GenerateImageRequest(prompt="x", refs=(_IN_PROJECT,))) is False
     captioned = replace(_FOREIGN, display_name="a")
     two = (captioned, replace(captioned, name="00000000-0000-0000-0000-000000000007"))
-    assert direct_only(GenerateImageRequest(prompt="x", refs=two)) is True  # measured (#1906)
-    assert direct_only(GenerateImageRequest(prompt="x", refs=two, count=2)) is False  # UI: 36
+    assert direct_only(GenerateImageRequest(prompt="x", refs=two)) is True
+    assert direct_only(GenerateImageRequest(prompt="x", refs=two, count=2)) is True
+    assert (
+        direct_only(
+            GenerateImageRequest(prompt="x", refs=two, aspect=Aspect.LANDSCAPE_TWENTY_ONE_NINE)
+        )
+        is False
+    )
     assert direct_only(GenerateImageRequest(prompt="x")) is False
     # An uncaptioned in-project ref: the composer refuses it, so direct is its only route.
     bare = ImageRef("m-bare", in_project=True)

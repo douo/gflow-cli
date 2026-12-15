@@ -511,8 +511,8 @@ def test_dotenv_kill_switch_forces_ui_route(
     assert make_transport().name == "ui_automation"
 
 
-def test_t2i_harbor_seal_count4_plans_headed(tmp_path: Path) -> None:
-    """HARBOR_SEAL and BELUGA_THINKING_MED were measured with count 1 only: ``-n 4`` plans UI."""
+def test_t2i_harbor_seal_and_nano3_count4_plans_headless(tmp_path: Path) -> None:
+    """Wire-mapped models (nano2-lite, nano3) route direct (headless) across count 1-4."""
     from gflow_cli.cli import main
 
     for alias in ("nano2-lite", "nano3"):
@@ -531,18 +531,20 @@ def test_t2i_harbor_seal_count4_plans_headed(tmp_path: Path) -> None:
                 ],
             )
         factory.assert_called_once()
-        assert factory.call_args.kwargs["visibility"] is BrowserVisibility.HEADED
+        assert factory.call_args.kwargs["visibility"] is BrowserVisibility.HEADLESS
 
 
-def test_batch_row_count4_harbor_seal_plans_ui() -> None:
-    """The planned row is the request the batch sends, count included."""
+def test_batch_row_count4_harbor_seal_and_nano3_plans_direct() -> None:
+    """Wire-mapped batch rows route direct at count 1-4, and UI on unmeasured dropdown aspects."""
     from gflow_cli.image_batch import BatchPromptItem, planned_row_route
 
     for alias in ("nano2-lite", "nano3"):
         one = BatchPromptItem(text="a lighthouse", aspect_ratio="9:16", model=alias)
         assert planned_row_route(one, None) is Route.DIRECT
         four = BatchPromptItem(text="a lighthouse", aspect_ratio="9:16", model=alias, count=4)
-        assert planned_row_route(four, None) is Route.UI
+        assert planned_row_route(four, None) is Route.DIRECT
+        dropdown = BatchPromptItem(text="a lighthouse", aspect_ratio="21:9", model=alias)
+        assert planned_row_route(dropdown, None) is Route.UI
 
 
 @pytest.mark.usefixtures("positive_balance")

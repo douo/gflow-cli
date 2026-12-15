@@ -760,6 +760,18 @@ def test_auto_ui_route_launches_headed() -> None:
         )
         == BrowserVisibility.HEADED
     )
+    dropdown_aspect_req = GenerateImageRequest(
+        prompt="p",
+        model=ImageModel.BELUGA_THINKING_MED,
+        aspect=ImageAspect.LANDSCAPE_TWENTY_ONE_NINE,
+    )
+    assert (
+        plan_visibility(
+            VisibilitySetting.AUTO,
+            [choose_image_route(dropdown_aspect_req, flow_host="", proxy_configured=False)],
+        )
+        == BrowserVisibility.HEADED
+    )
     local_ref_obj_req = GenerateImageRequest(
         prompt="p",
         model=ImageModel.NARWHAL,
@@ -778,7 +790,7 @@ def test_auto_ui_route_launches_headed() -> None:
             VisibilitySetting.AUTO,
             [choose_image_route(local_ref_obj_req, flow_host="", proxy_configured=False)],
         )
-        == BrowserVisibility.HEADED
+        == BrowserVisibility.HEADLESS
     )
 
     # Capped video
@@ -863,9 +875,8 @@ def test_measured_keys_exist_in_htrjv_fixture() -> None:
 
 
 def test_gem_pix_2_route_mirrors_harbor_seal() -> None:
-    """GEM_PIX_2 routes DIRECT only for 9:16 n1 with at most one reference (#1906); 16:9,
-    n2, or two references route UI."""
-    # 9:16 (portrait) n1 -> direct
+    """Wire-mapped models (including GEM_PIX_2 and nano3) route DIRECT across the 5
+    measured classic aspects, count 1-4, and multiple in-project/cross-project refs."""
     req_direct = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
@@ -874,25 +885,22 @@ def test_gem_pix_2_route_mirrors_harbor_seal() -> None:
     )
     assert choose_image_route(req_direct, flow_host="", proxy_configured=False) == Route.DIRECT
 
-    # 16:9 (landscape) -> UI
     req_land = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
         aspect=ImageAspect.LANDSCAPE,
         count=1,
     )
-    assert choose_image_route(req_land, flow_host="", proxy_configured=False) == Route.UI
+    assert choose_image_route(req_land, flow_host="", proxy_configured=False) == Route.DIRECT
 
-    # n2 -> UI
     req_n2 = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
         aspect=ImageAspect.PORTRAIT,
         count=2,
     )
-    assert choose_image_route(req_n2, flow_host="", proxy_configured=False) == Route.UI
+    assert choose_image_route(req_n2, flow_host="", proxy_configured=False) == Route.DIRECT
 
-    # one reference from another project -> direct (#1906, measured)
     req_ref = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
@@ -901,38 +909,35 @@ def test_gem_pix_2_route_mirrors_harbor_seal() -> None:
         refs=[ImageRef("uuid-1")],
     )
     assert choose_image_route(req_ref, flow_host="", proxy_configured=False) == Route.DIRECT
-    # an in-project reference -> UI (measured from another project only)
-    req_in = replace(req_ref, refs=[ImageRef("uuid-1", in_project=True, display_name="img1")])
-    assert choose_image_route(req_in, flow_host="", proxy_configured=False) == Route.UI
 
-    # two references -> UI (measured with nano2 only)
+    req_in = replace(req_ref, refs=[ImageRef("uuid-1", in_project=True, display_name="img1")])
+    assert choose_image_route(req_in, flow_host="", proxy_configured=False) == Route.DIRECT
+
     req_refs = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
-        aspect=ImageAspect.PORTRAIT,
-        count=1,
+        aspect=ImageAspect.SQUARE,
+        count=2,
         refs=[ImageRef("uuid-1"), ImageRef("uuid-2")],
     )
-    assert choose_image_route(req_refs, flow_host="", proxy_configured=False) == Route.UI
+    assert choose_image_route(req_refs, flow_host="", proxy_configured=False) == Route.DIRECT
 
-    # one reference, landscape -> UI
-    req_ref_land = GenerateImageRequest(
+    req_dropdown = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.GEM_PIX_2,
-        aspect=ImageAspect.LANDSCAPE,
+        aspect=ImageAspect.LANDSCAPE_TWENTY_ONE_NINE,
         count=1,
         refs=[ImageRef("uuid-1")],
     )
-    assert choose_image_route(req_ref_land, flow_host="", proxy_configured=False) == Route.UI
+    assert choose_image_route(req_dropdown, flow_host="", proxy_configured=False) == Route.UI
 
 
 def test_direct_can_serve_rules() -> None:
-    """direct_can_serve preserves #1549 and #1552 allowlist rules."""
-    # Beluga (Narwhal)
+    """direct_can_serve supports all wire-mapped image models across measured aspects,
+    counts 1-4, and per-model reference caps."""
     req_beluga = GenerateImageRequest(prompt="a cat", model=ImageModel.NARWHAL)
     assert direct_can_serve(req_beluga) is True
 
-    # Beluga with in-project ref (no local_path, display_name present)
     req_beluga_ref = GenerateImageRequest(
         prompt="a cat",
         model=ImageModel.NARWHAL,
@@ -940,8 +945,6 @@ def test_direct_can_serve_rules() -> None:
     )
     assert direct_can_serve(req_beluga_ref) is True
 
-    # Harbor Seal and Beluga Thinking Med (Nano Banana 3): portrait count 1, no refs -> True;
-    # landscape, count 2, or in-project ref -> False
     for non_narwhal in (ImageModel.HARBOR_SEAL, ImageModel.BELUGA_THINKING_MED):
         req_m = GenerateImageRequest(
             prompt="a cat",
@@ -950,13 +953,29 @@ def test_direct_can_serve_rules() -> None:
             count=1,
         )
         assert direct_can_serve(req_m) is True
-        assert direct_can_serve(replace(req_m, aspect=ImageAspect.LANDSCAPE)) is False
-        assert direct_can_serve(replace(req_m, count=2)) is False
+        assert direct_can_serve(replace(req_m, aspect=ImageAspect.LANDSCAPE)) is True
+        assert direct_can_serve(replace(req_m, count=2)) is True
         req_m_ref = replace(req_m, refs=[ImageRef("uuid-1")])
         assert direct_can_serve(req_m_ref) is True
         in_project = [ImageRef("uuid-1", in_project=True, display_name="img1")]
-        assert direct_can_serve(replace(req_m_ref, refs=in_project)) is False
-        assert direct_can_serve(replace(req_m_ref, count=2)) is False
+        assert direct_can_serve(replace(req_m_ref, refs=in_project)) is True
+        assert direct_can_serve(replace(req_m_ref, count=2)) is True
+        # Dropdown aspect still routes UI
+        assert (
+            direct_can_serve(replace(req_m, aspect=ImageAspect.LANDSCAPE_TWENTY_ONE_NINE)) is False
+        )
+
+    # Nano Banana 3 supports up to 14 references over direct HTTP across classic aspects
+    nb3_14_refs = GenerateImageRequest(
+        prompt="a cat",
+        model=ImageModel.BELUGA_THINKING_MED,
+        aspect=ImageAspect.SQUARE,
+        count=1,
+        refs=[
+            ImageRef(f"uuid-{i}", in_project=i % 2 == 0, display_name=f"r{i}") for i in range(14)
+        ],
+    )
+    assert direct_can_serve(nb3_14_refs) is True
 
     # Agentic UI mode -> False
     req_agentic = GenerateImageRequest(
@@ -1044,8 +1063,8 @@ def test_an_uncaptioned_in_project_ref_with_its_local_file_goes_direct() -> None
 
 def test_a_run_batch_child_of_an_uncaptioned_parent_goes_direct_only() -> None:
     """A `gflow run` "batch:N" row references its parent in place with no file; a parent
-    Flow returned without a caption gets the stand-in, so with nano2 it goes direct, and
-    direct is its only route (#1906)."""
+    Flow returned without a caption gets the stand-in, so wire-mapped models go direct,
+    and direct is its only route (#1906)."""
     from gflow_cli.api.transports.direct_http._route import direct_only
 
     child = ImageRef("uuid-parent", display_name="", in_project=True)
@@ -1053,92 +1072,85 @@ def test_a_run_batch_child_of_an_uncaptioned_parent_goes_direct_only() -> None:
     assert direct_can_serve(request) is True
     assert direct_only(request) is True
     lite = replace(request, model=ImageModel.HARBOR_SEAL)
-    assert direct_can_serve(lite) is False
+    assert direct_can_serve(lite) is True
+    assert direct_only(lite) is True
+    unmapped = replace(request, model=ImageModel.IMAGEN_3_5)
+    assert direct_can_serve(unmapped) is False
 
 
-def test_an_in_project_ref_with_its_local_file_keeps_the_upload_path() -> None:
-    """An in-project ref holding its local file goes through the upload rules (#772)."""
+def test_an_in_project_ref_with_its_local_file_goes_direct() -> None:
+    """An in-project ref holding its local file (reused upload) still routes direct."""
     ref = ImageRef(
         "uuid-1", in_project=True, display_name="i", local_path="a", local_sha256="0" * 64
     )
     request = GenerateImageRequest(prompt="a cat", model=ImageModel.NARWHAL, refs=[ref])
-    assert direct_can_serve(request) is False
+    assert direct_can_serve(request) is True
 
 
 @pytest.mark.parametrize(
-    "refs",
+    ("model", "aspect", "count", "refs"),
     [
-        [ImageRef("uuid-1", display_name="a"), ImageRef("uuid-2", display_name="b")],
-        [
-            ImageRef("uuid-1", in_project=True, display_name="a"),
-            ImageRef("uuid-2", in_project=True, display_name="b"),
-        ],
-        [
-            ImageRef(f"uuid-{i}", in_project=i % 2 == 0, display_name=f"c{i}")
-            for i in range(DIRECT_MAX_IMAGE_REFS)
-        ],
+        (
+            ImageModel.NARWHAL,
+            ImageAspect.PORTRAIT,
+            1,
+            [ImageRef("uuid-1", display_name="a"), ImageRef("uuid-2", display_name="b")],
+        ),
+        (
+            ImageModel.NARWHAL,
+            ImageAspect.SQUARE,
+            2,
+            [
+                ImageRef("uuid-1", in_project=True, display_name="a"),
+                ImageRef("uuid-2", in_project=True, display_name="b"),
+            ],
+        ),
+        (
+            ImageModel.NARWHAL,
+            ImageAspect.LANDSCAPE,
+            1,
+            [ImageRef(f"uuid-{i}", in_project=i % 2 == 0, display_name=f"c{i}") for i in range(10)],
+        ),
+        (
+            ImageModel.BELUGA_THINKING_MED,
+            ImageAspect.SQUARE,
+            1,
+            [
+                ImageRef(f"uuid-{i}", in_project=i % 2 == 0, display_name=f"c{i}")
+                for i in range(DIRECT_MAX_IMAGE_REFS)
+            ],
+        ),
+        (
+            ImageModel.BELUGA_THINKING_MED,
+            ImageAspect.PORTRAIT,
+            2,
+            [ImageRef("uuid-1"), ImageRef("uuid-2", in_project=True)],
+        ),
+        (
+            ImageModel.HARBOR_SEAL,
+            ImageAspect.SQUARE,
+            1,
+            [ImageRef("uuid-1"), ImageRef("uuid-2"), ImageRef("uuid-3")],
+        ),
     ],
 )
-def test_several_refs_go_direct_with_nano2_and_count_1(refs: list[ImageRef]) -> None:
-    """Measured with 2 and 4 references, from this project, another one and both (#1906)."""
-    request = GenerateImageRequest(prompt="a cat", model=ImageModel.NARWHAL, refs=refs)
+def test_several_refs_go_direct_within_model_cap(
+    model: ImageModel, aspect: ImageAspect, count: int, refs: list[ImageRef]
+) -> None:
+    request = GenerateImageRequest(
+        prompt="a cat", model=model, aspect=aspect, count=count, refs=refs
+    )
     assert direct_can_serve(request) is True
 
 
 @pytest.mark.parametrize(
     "request_",
     [
-        # more references than were measured
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            refs=[ImageRef(f"uuid-{i}") for i in range(DIRECT_MAX_IMAGE_REFS + 1)],
-        ),
-        # several references with count 2: unmeasured
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            count=2,
-            refs=[ImageRef("uuid-1"), ImageRef("uuid-2")],
-        ),
-        # one in-project ref holding its local file: the upload rules
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            refs=[
-                ImageRef("uuid-1"),
-                ImageRef(
-                    "uuid-2",
-                    in_project=True,
-                    display_name="b",
-                    local_path="a",
-                    local_sha256="0" * 64,
-                ),
-            ],
-        ),
-        # several references at another aspect: measured portrait only
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            aspect=ImageAspect.LANDSCAPE,
-            refs=[ImageRef("uuid-1"), ImageRef("uuid-2")],
-        ),
         # the same reference twice
         GenerateImageRequest(
             prompt="a cat",
             model=ImageModel.NARWHAL,
             refs=[ImageRef("uuid-1"), ImageRef("uuid-1")],
-        ),
-        # several references with one that would get the stand-in caption: measured alone only
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            refs=[ImageRef("uuid-1", display_name="a"), ImageRef("uuid-2", in_project=True)],
-        ),
-        GenerateImageRequest(
-            prompt="a cat",
-            model=ImageModel.NARWHAL,
-            refs=[ImageRef("uuid-1", display_name="a"), ImageRef("uuid-2")],
         ),
         # ...whatever its letter case
         GenerateImageRequest(
@@ -1146,10 +1158,22 @@ def test_several_refs_go_direct_with_nano2_and_count_1(refs: list[ImageRef]) -> 
             model=ImageModel.NARWHAL,
             refs=[ImageRef("UUID-1"), ImageRef("uuid-1")],
         ),
-        # several references with nano2-lite: measured with nano2 only
         GenerateImageRequest(
             prompt="a cat",
-            model=ImageModel.HARBOR_SEAL,
+            model=ImageModel.BELUGA_THINKING_MED,
+            refs=[ImageRef("UUID-1"), ImageRef("uuid-1")],
+        ),
+        # unmapped wire model
+        GenerateImageRequest(
+            prompt="a cat",
+            model=ImageModel.IMAGEN_3_5,
+            refs=[ImageRef("uuid-1"), ImageRef("uuid-2")],
+        ),
+        # unmeasured dropdown aspect with several references
+        GenerateImageRequest(
+            prompt="a cat",
+            model=ImageModel.BELUGA_THINKING_MED,
+            aspect=ImageAspect.LANDSCAPE_TWENTY_ONE_NINE,
             refs=[ImageRef("uuid-1"), ImageRef("uuid-2")],
         ),
     ],
@@ -1161,13 +1185,20 @@ def test_unmeasured_multi_ref_shapes_stay_ui(request_: GenerateImageRequest) -> 
 @pytest.mark.parametrize(
     ("changes", "reason"),
     [
-        ({"model": ImageModel.HARBOR_SEAL}, "with nano2-lite (nano2 only)"),
-        ({"model": ImageModel.BELUGA_THINKING_MED}, "with nano3 (nano2 only)"),
-        ({"count": 2}, "count"),
-        ({"aspect": ImageAspect.LANDSCAPE}, "at 16:9 (9:16 only)"),
-        ({"refs": [ImageRef(f"u{i}", display_name="c") for i in range(5)]}, "more than 4"),
+        ({"model": ImageModel.IMAGEN_3_5}, "with image4"),
+        ({"model": ImageModel.HARBOR_SEAL}, None),
+        ({"model": ImageModel.BELUGA_THINKING_MED}, None),
+        ({"count": 2}, None),
+        ({"aspect": ImageAspect.LANDSCAPE}, None),
+        (
+            {
+                "model": ImageModel.BELUGA_THINKING_MED,
+                "refs": [ImageRef(f"u{i}", display_name="c") for i in range(14)],
+            },
+            None,
+        ),
         ({"refs": [ImageRef("u1", display_name="c"), ImageRef("U1", display_name="c")]}, "twice"),
-        ({"refs": [ImageRef("u1", display_name="c"), ImageRef("u2")]}, "uncaptioned"),
+        ({"refs": [ImageRef("u1", display_name="c"), ImageRef("u2")]}, None),
         ({"refs": [ImageRef("u1", display_name="c")]}, None),
         ({}, None),
     ],
@@ -1360,15 +1391,30 @@ def _local_sha() -> str:
             {"refs": (ImageRef(name="m", local_path="a.jpg", local_sha256=_local_sha()),)},
             False,
         ),
-        # The direct rules for references still apply (count, model).
-        # Headless was measured with one local file and nano2 only (#1554).
-        ({"ref_paths": (Path("a.jpg"), Path("b.jpg"))}, False),
-        ({"ref_paths": (Path("a.jpg"),), "model": ImageModel.GEM_PIX_2}, False),
+        # Multiple local files and other wire-mapped models also run headless + direct HTTP.
+        ({"ref_paths": (Path("a.jpg"), Path("b.jpg"))}, True),
+        (
+            {
+                "ref_paths": tuple(Path(f"r{i}.jpg") for i in range(9)),
+                "model": ImageModel.BELUGA_THINKING_MED,
+                "aspect": ImageAspect.SQUARE,
+            },
+            True,
+        ),
+        ({"ref_paths": (Path("a.jpg"),), "model": ImageModel.GEM_PIX_2}, True),
         (
             {
                 "ref_paths": (Path("a.jpg"),),
                 "model": ImageModel.GEM_PIX_2,
                 "aspect": ImageAspect.LANDSCAPE,
+            },
+            True,
+        ),
+        (
+            {
+                "ref_paths": (Path("a.jpg"),),
+                "model": ImageModel.BELUGA_THINKING_MED,
+                "aspect": ImageAspect.LANDSCAPE_TWENTY_ONE_NINE,
             },
             False,
         ),

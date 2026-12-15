@@ -182,9 +182,8 @@ async def test_a_file_the_upload_check_refuses_keeps_its_old_route(tmp_path: Pat
     assert req.ref_paths == (text,) and req.refs == ()
 
 
-async def test_several_uploaded_files_keep_the_composer_route(tmp_path: Path) -> None:
-    """#1906 measured several references only as catalogued media ids: a request with more
-    than one reference that includes an uploaded file stays on the composer, as before."""
+async def test_several_uploaded_files_go_direct(tmp_path: Path) -> None:
+    """Multiple uploaded local files route direct over ogiZ0b without pinning to the UI."""
     from gflow_cli.api.generation_route import direct_can_serve
 
     paths = [tmp_path / "a.png", tmp_path / "b.png"]
@@ -211,7 +210,7 @@ async def test_several_uploaded_files_keep_the_composer_route(tmp_path: Path) ->
         recorder.close()
     (sent,) = seen
     assert len(sent.refs) == 2 and not sent.ref_paths
-    assert direct_can_serve(sent) is False
+    assert direct_can_serve(sent) is True
 
 
 async def test_one_uploaded_file_still_goes_direct(ref: Path) -> None:
@@ -222,9 +221,9 @@ async def test_one_uploaded_file_still_goes_direct(ref: Path) -> None:
     assert direct_can_serve(sent) is True
 
 
-async def test_an_unreadable_file_after_upload_still_keeps_the_composer(tmp_path: Path) -> None:
-    """The post-upload hash may fail (the file moved): the file keeps its old route, so a
-    several-reference request stays on the composer and nothing raises."""
+async def test_an_unreadable_file_after_upload_keeps_uploaded_refs_direct(tmp_path: Path) -> None:
+    """Once maseQ returns a media id, removing the local file afterwards still keeps the
+    uploaded refs for direct HTTP submission."""
     from gflow_cli.api.generation_route import direct_can_serve
 
     paths = [tmp_path / "a.png", tmp_path / "b.png"]
@@ -257,5 +256,5 @@ async def test_an_unreadable_file_after_upload_still_keeps_the_composer(tmp_path
     finally:
         recorder.close()
     (sent,) = seen
-    assert sent.ref_paths == tuple(paths)
-    assert direct_can_serve(sent) is False
+    assert len(sent.refs) == 2 and not sent.ref_paths
+    assert direct_can_serve(sent) is True
