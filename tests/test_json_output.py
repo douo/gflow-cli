@@ -174,6 +174,56 @@ class TestVideoResult:
         )
         payload = json_output.video_result(command="video t2v", request=req, result=result)
         assert payload["request"]["model"] is None
+        assert "results" not in payload
+
+    def test_multi_variant_batch_adds_variant_summary(self, tmp_path: Path) -> None:
+        req = GenerateVideoRequest(
+            prompt="wide shot",
+            mode=Mode.I2V,
+            model=VideoModel.VEO_3_1_LITE,
+            aspect=Aspect.LANDSCAPE,
+            count=3,
+            start_image=tmp_path / "start.png",
+        )
+        v1 = VideoResult(
+            status=VideoStatus(media_id="m-1", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=tmp_path / "clip_1.mp4",
+            project_id="proj-1",
+            workflow_id="wf-1",
+            transport="direct_http",
+            visibility="headless",
+        )
+        v2 = VideoResult(
+            status=VideoStatus(
+                media_id="m-2",
+                status="MEDIA_GENERATION_STATUS_FAILED",
+                error_message="policy",
+            ),
+            local_path=None,
+            project_id="proj-1",
+            workflow_id="wf-2",
+            transport="direct_http",
+            visibility="headless",
+        )
+        v3 = VideoResult(
+            status=VideoStatus(media_id="m-3", status="MEDIA_GENERATION_STATUS_SUCCESSFUL"),
+            local_path=tmp_path / "clip_3.mp4",
+            project_id="proj-1",
+            workflow_id="wf-3",
+            transport="direct_http",
+            visibility="headless",
+        )
+        batch = replace(v1, variants=(v1, v2, v3))
+        payload = json_output.video_result(command="video i2v", request=req, result=batch)
+        assert payload["route"] == "direct"
+        assert payload["visibility"] == "headless"
+        assert payload["requested"] == 3
+        assert payload["returned"] == 2
+        assert payload["failed_count"] == 1
+        assert payload["partial"] is True
+        assert payload["missing_media_ids"] == ["m-2"]
+        assert [r["media_id"] for r in payload["results"]] == ["m-1", "m-2", "m-3"]
+        assert [r["outcome"] for r in payload["results"]] == ["succeeded", "failed", "succeeded"]
 
 
 def test_json_output_carries_route_visibility_retried(tmp_path: Path) -> None:

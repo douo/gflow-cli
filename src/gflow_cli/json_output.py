@@ -321,7 +321,7 @@ def video_result(
     """
     # A bare t2v names no model; the direct path reports the request it resolved and sent.
     sent = result.sent_request or request
-    return _clip_payload(
+    payload = _clip_payload(
         command,
         result,
         {
@@ -335,6 +335,9 @@ def video_result(
         },
         warnings,
     )
+    if result.variants:
+        _add_variant_summary(payload, request.count, result.variants)
+    return payload
 
 
 def _variant_outcome(item: VideoResult) -> str:

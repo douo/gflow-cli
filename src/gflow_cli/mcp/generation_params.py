@@ -6,6 +6,7 @@ name, so the tool module does not grow.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -20,7 +21,8 @@ from gflow_cli.api.submit_policy import VisibilitySetting
 from gflow_cli.config import UiMode
 from gflow_cli.data.models import AssetLookup
 from gflow_cli.error_docs import mcp_docs_pointer
-from gflow_cli.errors import NextAction, outcome_members
+from gflow_cli.errors import ConfigurationError, NextAction, outcome_members
+from gflow_cli.paths import numbered_path, validate_output_target
 from gflow_cli.tools.invocation import ToolInvocation
 from gflow_cli.tools.registry import tool_names
 
@@ -323,6 +325,39 @@ def task_output_assets(
             mode=task_type,
         )
     )
+
+
+def requested_output_count(
+    task_type: str, payload: dict[str, Any], cp: dict[str, Any]
+) -> int:
+    """How many output files a completed task asked for (1 unless multi-variant)."""
+    has_variants = isinstance(cp.get("variant_results"), list)
+    raw = payload.get("count", 1) if (task_type == "edit" or has_variants) else 1
+    return raw if type(raw) is int else 1
+
+
+def validate_video_output(
+    resolved: str | None | dict[str, Any],
+    count: int,
+    confine: Callable[[str], str | dict[str, Any]],
+) -> str | None | dict[str, Any]:
+    """Check video ``count`` (1–4) and confine every numbered ``out_file`` target."""
+    if isinstance(resolved, dict):
+        return resolved
+    if type(count) is not int or not (1 <= count <= 4):
+        return bad_param("Invalid count", f"count must be 1-4, got {count}.")
+    if resolved is None or count <= 1:
+        return resolved
+    base = Path(resolved)
+    for idx in range(1, count + 1):
+        derived = confine(str(numbered_path(base, idx)))
+        if isinstance(derived, dict):
+            return derived
+    try:
+        validate_output_target(base, count)
+    except ConfigurationError as exc:
+        return bad_param("Invalid Output", str(exc))
+    return resolved
 
 
 def _invalid_tools(detail: str, *, rule: str) -> dict[str, Any]:

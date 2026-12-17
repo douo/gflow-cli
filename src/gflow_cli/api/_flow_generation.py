@@ -206,13 +206,20 @@ def _relay_remote_started(
     if on_checkpoint is None:
         return on_started
     observer: GenerationCheckpointObserver = on_checkpoint
+    seen_media_ids: list[str] = []
+    seen_workflow_ids: list[str] = []
 
     def _relay(started: VideoStarted) -> Awaitable[None] | None:
+        if started.media_id and started.media_id not in seen_media_ids:
+            seen_media_ids.append(started.media_id)
+        if started.workflow_id and started.workflow_id not in seen_workflow_ids:
+            seen_workflow_ids.append(started.workflow_id)
         observer(
             GenerationCheckpoint(
                 phase="remote_started",
                 operation_id=started.flow_operation_id,
-                media_ids=(started.media_id,),
+                media_ids=tuple(seen_media_ids),
+                workflow_ids=tuple(seen_workflow_ids),
             ),
         )
         return on_started(started) if on_started is not None else None
@@ -1041,7 +1048,19 @@ class GenerationSurface(WorkspaceSurface):
         """
         if not isinstance(result, (GeneratedImage, VideoResult)):
             return result
-        stamped = _dc_replace(result, visibility=self.visibility.value, retried=retried)
+        if isinstance(result, VideoResult) and result.variants:
+            stamped_variants = tuple(
+                _dc_replace(v, visibility=self.visibility.value, retried=retried)
+                for v in result.variants
+            )
+            stamped = _dc_replace(
+                result,
+                visibility=self.visibility.value,
+                retried=retried,
+                variants=stamped_variants,
+            )
+        else:
+            stamped = _dc_replace(result, visibility=self.visibility.value, retried=retried)
         logger.info(
             "generation.path",
             route=stamped.route,

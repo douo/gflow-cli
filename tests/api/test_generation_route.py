@@ -255,19 +255,17 @@ def test_unmeasured_shapes_route_ui() -> None:
         == Route.UI
     )
 
-    # Omni I2V at 9:16 (unmeasured: only 16:9 is measured)
-    omni_i2v_portrait = GenerateVideoRequest(
-        prompt="test omni i2v portrait",
+    # Omni I2V without duration/resolution (unmeasured: Omni keys require explicit duration+res)
+    omni_i2v_unmeasured = GenerateVideoRequest(
+        prompt="test omni i2v unset",
         mode=Mode.I2V,
         model=VideoModel.OMNI_1_2_FLASH,
-        duration=4,
-        resolution="360p",
         aspect=VideoAspect.PORTRAIT,
         start_image=Path("start.png"),
     )
     assert (
         choose_video_route(
-            omni_i2v_portrait, flow_host="", proxy_configured=False, effective_max_credits=None
+            omni_i2v_unmeasured, flow_host="", proxy_configured=False, effective_max_credits=None
         )
         == Route.UI
     )
@@ -463,24 +461,25 @@ def test_video_direct_only_for_exact_measured_tuple() -> None:
         == Route.UI
     )
 
-    # Count > 1 routes UI
-    assert (
-        choose_video_route(
-            GenerateVideoRequest(
-                prompt="p",
-                mode=Mode.T2V,
-                model=VideoModel.OMNI_1_2_FLASH,
-                duration=4,
-                resolution="360p",
-                aspect=VideoAspect.LANDSCAPE,
-                count=2,
-            ),
-            flow_host="",
-            proxy_configured=False,
-            effective_max_credits=None,
+    # Count 1..4 on measured tuples routes DIRECT (batched items in one POST)
+    for count in (2, 4):
+        assert (
+            choose_video_route(
+                GenerateVideoRequest(
+                    prompt="p",
+                    mode=Mode.T2V,
+                    model=VideoModel.OMNI_1_2_FLASH,
+                    duration=4,
+                    resolution="360p",
+                    aspect=VideoAspect.LANDSCAPE,
+                    count=count,
+                ),
+                flow_host="",
+                proxy_configured=False,
+                effective_max_credits=None,
+            )
+            == Route.DIRECT
         )
-        == Route.UI
-    )
 
 
 def test_i2v_model_none_normalises_to_veo_3_1_i2v_lite_and_routes_direct() -> None:
@@ -1217,18 +1216,29 @@ def test_multi_ref_limit_names_the_broken_limit(
 @pytest.mark.parametrize(
     "request_",
     [
-        # only the hand-built frame was ever sent for these; the app's frame was not captured
+        # Uncaptured / unmeasured video tuples still route UI:
+        # - Veo 3.1 Lite T2V (no measured YhhmEf key)
+        # - Veo 3.1 Lite I2V with 4s/6s (separate catalog keys veo_3_1_i2v_s_lite_4s/6s)
+        # - Omni 1.2 Flash R2V (MZZa6b payload is uncaptured)
+        GenerateVideoRequest(
+            prompt="p", mode=Mode.T2V, model=VideoModel.VEO_3_1_LITE, aspect=VideoAspect.LANDSCAPE
+        ),
         GenerateVideoRequest(
             prompt="p",
             mode=Mode.I2V,
-            model=VideoModel.OMNI_1_2_FLASH,
+            model=VideoModel.VEO_3_1_LITE,
             duration=4,
-            resolution="360p",
             aspect=VideoAspect.LANDSCAPE,
             start_image=Path("start.png"),
         ),
         GenerateVideoRequest(
-            prompt="p", mode=Mode.T2V, model=VideoModel.VEO_3_1_LITE, aspect=VideoAspect.LANDSCAPE
+            prompt="p",
+            mode=Mode.R2V,
+            model=VideoModel.OMNI_1_2_FLASH,
+            duration=4,
+            resolution="360p",
+            aspect=VideoAspect.LANDSCAPE,
+            reference_images=(Path("ref.png"),),
         ),
     ],
 )
@@ -1329,13 +1339,13 @@ def test_explicit_request_fields_win_over_the_selection() -> None:
 @pytest.mark.parametrize(
     "request_",
     [
-        GenerateVideoRequest(prompt="p", count=2),
         GenerateVideoRequest(prompt="p", reference_entities=("e1",)),
         GenerateVideoRequest(prompt="p", max_credits=50),
+        GenerateVideoRequest(prompt="p", count=2, max_credits=50),
     ],
 )
 def test_bare_t2v_with_an_unmeasured_shape_routes_ui(request_: GenerateVideoRequest) -> None:
-    """The selection keys the model only: the count, references and a cap still route."""
+    """The selection keys the model only: references and a credit cap still route UI."""
     route = choose_video_route(
         request_, flow_host="flow.google.com", proxy_configured=False, effective_max_credits=None
     )
@@ -1573,3 +1583,141 @@ def test_image_upscale_routes_ui_off_flow_google_or_unknown_scale(
 ) -> None:
     route = choose_image_upscale_route(scale, flow_host=flow_host, proxy_configured=proxy)
     assert route is Route.UI
+
+
+# --- Direct video 16:9, duration=8 alias, Omni I2V, and batch count=1..4 ---------------
+
+
+@pytest.mark.parametrize(
+    ("model", "duration", "aspect", "expected_slot"),
+    [
+        (VideoModel.VEO_3_1_LITE, None, VideoAspect.LANDSCAPE, 2),
+        (VideoModel.VEO_3_1_LITE, 8, VideoAspect.LANDSCAPE, 2),
+        (VideoModel.VEO_3_1_LITE, None, VideoAspect.PORTRAIT, 1),
+        (VideoModel.VEO_3_1_LITE, 8, VideoAspect.PORTRAIT, 1),
+        (None, None, VideoAspect.LANDSCAPE, 2),  # I2V default normalizes to VEO_3_1_LITE
+        (None, 8, VideoAspect.LANDSCAPE, 2),
+        (None, 8, VideoAspect.PORTRAIT, 1),
+    ],
+)
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_veo_lite_i2v_landscape_and_duration_8_route_direct(
+    model: VideoModel | None,
+    duration: int | None,
+    aspect: VideoAspect,
+    expected_slot: int,
+    count: int,
+) -> None:
+    """Veo 3.1 Lite I2V supports 16:9 (slot 2), 9:16 (slot 1), duration=None|8, count=1..4."""
+    req = GenerateVideoRequest(
+        prompt="slow camera pan",
+        mode=Mode.I2V,
+        model=model,
+        duration=duration,
+        aspect=aspect,
+        count=count,
+        start_image=Path("start.png"),
+    )
+    assert video_target(req) == VideoWireTarget("veo_3_1_i2v_lite", expected_slot)
+    assert (
+        choose_video_route(
+            req, flow_host="flow.google.com", proxy_configured=False, effective_max_credits=None
+        )
+        is Route.DIRECT
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"duration": 4},
+        {"duration": 6},
+        {"resolution": "720p"},
+        {"end_image": Path("end.png")},
+        {"start_image": None, "start_image_ref_id": "11111111-2222-3333-4444-555555555555"},
+    ],
+)
+def test_veo_lite_i2v_unmeasured_shapes_stay_on_ui(changes: dict[str, object]) -> None:
+    base = GenerateVideoRequest(
+        prompt="slow pan",
+        mode=Mode.I2V,
+        model=VideoModel.VEO_3_1_LITE,
+        aspect=VideoAspect.LANDSCAPE,
+        start_image=Path("start.png"),
+    )
+    req = replace(base, **changes)  # type: ignore[arg-type]
+    assert video_target(req) is None
+    assert (
+        choose_video_route(
+            req, flow_host="flow.google.com", proxy_configured=False, effective_max_credits=None
+        )
+        is Route.UI
+    )
+
+
+@pytest.mark.parametrize("duration", [3, 4, 8, 12, 15])
+@pytest.mark.parametrize(
+    ("resolution", "suffix"),
+    [("720p", ""), ("360p", "_360p")],
+)
+@pytest.mark.parametrize(
+    ("aspect", "slot"),
+    [(VideoAspect.LANDSCAPE, 2), (VideoAspect.PORTRAIT, 1)],
+)
+def test_omni_i2v_catalog_keys_route_direct(
+    duration: int, resolution: str, suffix: str, aspect: VideoAspect, slot: int
+) -> None:
+    """Catalog-verified Omni 1.2 Flash I2V keys (3-15s, 720p/360p, 16:9/9:16) route DIRECT."""
+    req = GenerateVideoRequest(
+        prompt="rain on glass",
+        mode=Mode.I2V,
+        model=VideoModel.OMNI_1_2_FLASH,
+        duration=duration,
+        resolution=resolution,
+        aspect=aspect,
+        count=2,
+        start_image=Path("start.png"),
+    )
+    assert video_target(req) == VideoWireTarget(f"macaron_cookie_i2v_{duration}s{suffix}", slot)
+    assert (
+        choose_video_route(
+            req, flow_host="flow.google.com", proxy_configured=False, effective_max_credits=None
+        )
+        is Route.DIRECT
+    )
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+def test_bare_t2v_count_1_to_4_routes_direct(count: int) -> None:
+    req = GenerateVideoRequest(prompt="p", aspect=VideoAspect.LANDSCAPE, count=count)
+    assert (
+        choose_video_route(
+            req, flow_host="flow.google.com", proxy_configured=False, effective_max_credits=None
+        )
+        is Route.DIRECT
+    )
+
+
+def test_capped_multi_count_t2v_does_not_claim_headless_cap_ui(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headless UI for a credit cap (#1554) stays restricted to count=1."""
+    from gflow_cli.api.transports.direct_http._route import cap_is_the_only_ui_reason
+
+    for key in ("GFLOW_CLI_FLOW_HOST", "GFLOW_CLI_UI_MODE", "GFLOW_CLI_TRANSPORT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("gflow_cli.api.flow_wire.proxy_configured", lambda: False)
+    reset_settings()
+    capped_single = GenerateVideoRequest(
+        prompt="p",
+        mode=Mode.T2V,
+        model=VideoModel.OMNI_1_2_FLASH,
+        duration=4,
+        resolution="360p",
+        aspect=VideoAspect.LANDSCAPE,
+        count=1,
+        max_credits=10,
+    )
+    capped_batch = replace(capped_single, count=2)
+    assert cap_is_the_only_ui_reason(capped_single) is True
+    assert cap_is_the_only_ui_reason(capped_batch) is False

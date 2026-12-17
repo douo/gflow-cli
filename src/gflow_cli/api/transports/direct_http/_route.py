@@ -137,7 +137,7 @@ def cap_is_the_only_ui_reason(request: GenerateVideoRequest) -> bool:
     A cap sends a video to the UI, where Flow's quote is read; when nothing else would, the
     run is the measured headless capped-text-to-video surface (#1554).
     """
-    if request.mode is not Mode.T2V or request.max_credits is None:
+    if request.mode is not Mode.T2V or request.max_credits is None or request.count != 1:
         return False
     uncapped = replace(request, max_credits=None)
     # An explicit measured key: a bare t2v's key is the account's selection, read on the page.

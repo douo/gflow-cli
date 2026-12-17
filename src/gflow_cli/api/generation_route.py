@@ -96,6 +96,14 @@ MEASURED_DIRECT_ASPECTS: frozenset[ImageAspect] = frozenset(
 )
 
 #: Exact (model, mode, duration, resolution, aspect) tuples measured on flow.google.com.
+#:
+#: * Omni 1.2 Flash T2V 4s 360p (16:9 / 9:16): captured & replayed direct (spike 2026-11-27).
+#: * Veo 3.1 Lite I2V (9:16 / 16:9, default or explicit 8s): ``veo_3_1_i2v_lite`` carries
+#:   ``videoLengthSeconds=8`` and both ``PORTRAIT`` (slot 1) and ``LANDSCAPE`` (slot 2) in
+#:   Flow's catalog; captured & replayed direct on ``eb1hJf`` (spike 2026-11-27).
+#: * Omni 1.2 Flash I2V (3–15s, 360p / 720p, 16:9 / 9:16): ``macaron_cookie_i2v_<N>s[_360p]``
+#:   keys are catalogued in ``HTrJv`` (no resolution suffix at 720p), and ``eb1hJf`` with
+#:   ``macaron_cookie_i2v_4s_360p`` at slot 2 was accepted live over direct HTTP (spike 2026-11-27).
 MEASURED_VIDEO_KEYS: dict[
     tuple[VideoModel | None, Mode, int | None, str | None, VideoAspect],
     VideoWireTarget,
@@ -109,6 +117,23 @@ MEASURED_VIDEO_KEYS: dict[
     (VideoModel.VEO_3_1_LITE, Mode.I2V, None, None, VideoAspect.PORTRAIT): VideoWireTarget(
         "veo_3_1_i2v_lite", 1
     ),
+    (VideoModel.VEO_3_1_LITE, Mode.I2V, 8, None, VideoAspect.PORTRAIT): VideoWireTarget(
+        "veo_3_1_i2v_lite", 1
+    ),
+    (VideoModel.VEO_3_1_LITE, Mode.I2V, None, None, VideoAspect.LANDSCAPE): VideoWireTarget(
+        "veo_3_1_i2v_lite", 2
+    ),
+    (VideoModel.VEO_3_1_LITE, Mode.I2V, 8, None, VideoAspect.LANDSCAPE): VideoWireTarget(
+        "veo_3_1_i2v_lite", 2
+    ),
+    **{
+        (VideoModel.OMNI_1_2_FLASH, Mode.I2V, seconds, resolution, aspect): VideoWireTarget(
+            f"macaron_cookie_i2v_{seconds}s{suffix}", aspect_slot
+        )
+        for seconds in range(3, 16)
+        for resolution, suffix in (("720p", ""), ("360p", "_360p"))
+        for aspect, aspect_slot in ((VideoAspect.PORTRAIT, 1), (VideoAspect.LANDSCAPE, 2))
+    },
 }
 
 #: The composer's ``videoModelFamilyId`` (``localStorage['flow-prompt-box-settings']``, spike
@@ -250,9 +275,9 @@ def _resolve_video_model(request: GenerateVideoRequest) -> VideoModel | None:
     return None
 
 
-def _single_plain_clip(request: GenerateVideoRequest) -> bool:
+def _plain_video_clip(request: GenerateVideoRequest) -> bool:
     return (
-        request.count == 1
+        1 <= request.count <= 4
         and not _has_video_references(request)
         and request.ui_mode is not UiMode.AGENTIC
     )
@@ -261,11 +286,11 @@ def _single_plain_clip(request: GenerateVideoRequest) -> bool:
 def video_target(request: GenerateVideoRequest) -> VideoWireTarget | None:
     """The measured wire key and aspect slot for ``request``'s shape, or ``None`` (the UI path).
 
-    Shape only: one clip, no references, not the agentic UI, an i2v start frame that is a
+    Shape only: count 1–4, no references, not the agentic UI, an i2v start frame that is a
     local file, and an exact measured tuple. The host, the proxy and the credit cap are the
     caller's (:func:`choose_video_route`).
     """
-    if not _single_plain_clip(request):
+    if not _plain_video_clip(request):
         return None
     model = _resolve_video_model(request)
     if model is None:
@@ -276,8 +301,8 @@ def video_target(request: GenerateVideoRequest) -> VideoWireTarget | None:
 
 
 def is_bare_t2v(request: GenerateVideoRequest) -> bool:
-    """A one-clip t2v with no model: its key is the account's selection, read after launch."""
-    return request.mode is Mode.T2V and request.model is None and _single_plain_clip(request)
+    """A plain t2v (count 1–4) with no model: key comes from account selection after launch."""
+    return request.mode is Mode.T2V and request.model is None and _plain_video_clip(request)
 
 
 def _int_field(selection: Mapping[str, object], name: str) -> int | None:

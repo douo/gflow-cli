@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import base64
 import json
+from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 from gflow_cli.api.image import Aspect
 from gflow_cli.api.image_layers import SVG_EDITOR_APPLET_ID, SVG_EDITOR_APPLET_VERSION
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 # entry[4], as Flow's own submit sends it (route-aborted captures, 2026-11-22). 9:16 and
 # 16:9 are also proven by direct POSTs (768x1376, 1376x768); the other three by capture.
@@ -117,9 +121,28 @@ def build_rpc_body(rpcid: str, payload: object, at_token: str) -> str:
     return urlencode({"f.req": f_req, "at": at_token})
 
 
+def _normalize_video_request_ids(
+    request_ids: tuple[str, str] | None,
+    entry_request_ids: Sequence[tuple[str, str]] | None,
+) -> tuple[tuple[str, str], ...]:
+    if entry_request_ids is not None:
+        if request_ids is not None:
+            msg = "pass either request_ids or entry_request_ids, not both"
+            raise ValueError(msg)
+        pairs = tuple(entry_request_ids)
+        if not pairs:
+            msg = "entry_request_ids must name at least one video"
+            raise ValueError(msg)
+        return pairs
+    if request_ids is None:
+        msg = "request_ids or entry_request_ids is required"
+        raise ValueError(msg)
+    return (request_ids,)
+
+
 def _video_body(
     rpcid: str,
-    item: list[object],
+    items: list[list[object]],
     *,
     project_id: str,
     recaptcha_token: str,
@@ -128,7 +151,7 @@ def _video_body(
 ) -> str:
     ctx: list[object] = [None, 22, None, None, None, project_id, None, None, None, None]
     ctx.append([recaptcha_token, 1])
-    return build_rpc_body(rpcid, [[item], ctx, [batch_id, 1]], at_token)
+    return build_rpc_body(rpcid, [items, ctx, [batch_id, 1]], at_token)
 
 
 def build_t2v_body(
@@ -140,22 +163,30 @@ def build_t2v_body(
     project_id: str,
     recaptcha_token: str,
     at_token: str,
-    request_ids: tuple[str, str],
     batch_id: str,
+    request_ids: tuple[str, str] | None = None,
+    entry_request_ids: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """The ``YhhmEf`` (text-to-video) body, as Flow's app sends it.
 
-    Captured 2026-11-27 (``--capture-defaults``) and accepted when replayed direct: the item
+    Captured 2026-11-27 (``--capture-defaults``) and accepted when replayed direct: each item
     ends with the duration slot (``[..., ids, null, null, [4]]``) and the batch tail is
     ``[batch_id, 1]``. A key with no duration (Veo 3.1 Lite) was measured without the slot.
+    Pass ``request_ids`` for one clip, or ``entry_request_ids`` (1–4 pairs) to batch multiple
+    items into one ``VideoFxService.BatchAsyncGenerateVideoText`` POST sharing ``ctx`` and
+    ``batch_id``.
     """
-    ids = [None, None, None, None, *request_ids]
-    item: list[object] = [[None, None, [[[prompt]]]], wire_key, aspect_slot, None, ids]
-    if duration is not None:
-        item += [None, None, [duration]]
+    all_ids = _normalize_video_request_ids(request_ids, entry_request_ids)
+    items: list[list[object]] = []
+    for pair in all_ids:
+        ids = [None, None, None, None, *pair]
+        item: list[object] = [[None, None, [[[prompt]]]], wire_key, aspect_slot, None, ids]
+        if duration is not None:
+            item += [None, None, [duration]]
+        items.append(item)
     return _video_body(
         "YhhmEf",
-        item,
+        items,
         project_id=project_id,
         recaptcha_token=recaptcha_token,
         at_token=at_token,
@@ -173,26 +204,35 @@ def build_i2v_body(
     project_id: str,
     recaptcha_token: str,
     at_token: str,
-    request_ids: tuple[str, str],
     batch_id: str,
+    request_ids: tuple[str, str] | None = None,
+    entry_request_ids: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """The ``eb1hJf`` (image-to-video, start frame) body, as Flow's app sends it.
 
     Captured and replayed 2026-11-27: the start frame's media id with its crop box
     (:func:`centred_crop`) at ``item[4]``, the batch tail ``[batch_id, 1]``.
+    Pass ``request_ids`` for one clip, or ``entry_request_ids`` (1–4 pairs) to batch multiple
+    items into one ``VideoFxService.BatchAsyncGenerateVideoStartImage`` POST sharing ``ctx``
+    and ``batch_id``.
     """
-    start = [None, start_media_id, None, None, None, crop]
-    item: list[object] = [
-        [None, None, [[[prompt]]]],
-        wire_key,
-        aspect_slot,
-        None,
-        start,
-        [None, None, None, None, *request_ids],
-    ]
+    all_ids = _normalize_video_request_ids(request_ids, entry_request_ids)
+    items: list[list[object]] = []
+    for pair in all_ids:
+        start = [None, start_media_id, None, None, None, list(crop)]
+        items.append(
+            [
+                [None, None, [[[prompt]]]],
+                wire_key,
+                aspect_slot,
+                None,
+                start,
+                [None, None, None, None, *pair],
+            ]
+        )
     return _video_body(
         "eb1hJf",
-        item,
+        items,
         project_id=project_id,
         recaptcha_token=recaptcha_token,
         at_token=at_token,

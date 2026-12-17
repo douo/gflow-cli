@@ -14,7 +14,7 @@ import contextlib
 import secrets
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING
 
@@ -92,7 +92,7 @@ class SubmitAttempt:
         self._profile_dir = profile_dir
         self._token_source = token_source
         self._on_before_submit = on_before_submit
-        self._accepted: str | None = None
+        self._accepted: list[str] = []
         self._recover_hint = ""
 
     async def __aenter__(self) -> SubmitAttempt:
@@ -124,18 +124,23 @@ class SubmitAttempt:
         self._name_accepted(ended.error)
         raise ended from exc
 
-    def note_accepted(self, media_id: str | None, *, recover_hint: str) -> None:
-        """Record the clip Flow says it accepted; call only after ``send`` returned.
+    def note_accepted(
+        self, media_id: str | Sequence[str] | None, *, recover_hint: str
+    ) -> None:
+        """Record the clip(s) Flow says it accepted; call only after ``send`` returned.
 
-        Only the first id is kept: one attempt is one submit, so one accepted clip.
+        Only the first call's id(s) are kept: one attempt is one submit.
         """
-        if media_id and self._accepted is None:
-            self._accepted, self._recover_hint = media_id, recover_hint
+        if not media_id or self._accepted:
+            return
+        ids = [media_id] if isinstance(media_id, str) else [m for m in media_id if m]
+        if ids:
+            self._accepted, self._recover_hint = ids, recover_hint
 
     def _name_accepted(self, error: GFlowError | None) -> None:
         # Once per error: ``note_finished`` rewrites the detail each time it runs.
         if error is not None and self._accepted and not getattr(error, "completed_media_ids", None):
-            note_finished(error, [self._accepted], self._recover_hint)
+            note_finished(error, list(self._accepted), self._recover_hint)
 
     async def mint(self) -> str:
         """The reCAPTCHA token for this write's action, from the injected source."""

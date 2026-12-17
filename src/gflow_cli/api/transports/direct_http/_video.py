@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import httpx
@@ -29,14 +29,17 @@ from gflow_cli.api.submit_policy import CLIP_RECOVER_HINT, not_sent
 from gflow_cli.api.transports._common import recoverable_clip_hint
 from gflow_cli.api.transports._ui_common import _is_allowed_download_host
 from gflow_cli.api.transports.batchexecute import (
+    STATUS_RUNNING,
     UNUSUAL_ACTIVITY_REASON,
-    generation_record,
+    GenerationRecord,
+    generation_records,
     parse_frames,
     rpc_errors,
 )
 from gflow_cli.api.transports.direct_http._gateway import (
     SubmitAttempt,
     _client,
+    _first_line,
     _post_request,
 )
 from gflow_cli.api.transports.direct_http._parse import (
@@ -60,7 +63,7 @@ from gflow_cli.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
     from playwright.async_api import Page
@@ -68,7 +71,6 @@ if TYPE_CHECKING:
     from gflow_cli.api import flow_wire
     from gflow_cli.api.generation_route import VideoWireTarget
     from gflow_cli.api.submit_policy import RecaptchaTokenSource
-    from gflow_cli.api.transports.batchexecute import GenerationRecord
     from gflow_cli.api.transports.migrated_composer import ClipSaver
     from gflow_cli.api.video import GenerateVideoRequest, VideoStartedCallback
 
@@ -113,7 +115,7 @@ async def run_direct_video(
     http_transport: httpx.AsyncBaseTransport | None = None,
     on_before_submit: Callable[[], None] | None = None,
 ) -> VideoResult:
-    """One direct video: mint, send once, poll, read, download; all inside one attempt."""
+    """One direct video batch (1–4 clips): mint, send once, poll, read, download."""
     request, target, start = job.request, job.target, job.start
     started = time.perf_counter()
     spec = _T2V if start is None else _I2V
@@ -122,39 +124,45 @@ async def run_direct_video(
         shell = await _project_shell(client, page, profile_dir, project_id)
         token = await attempt.mint()
         body = _submit_body(request, target, start, project_id, token, shell.at)
-        log.info("direct.frame_built", rpcid=spec[0], wire_key=target.wire_key)
+        log.info(
+            "direct.frame_built",
+            rpcid=spec[0],
+            wire_key=target.wire_key,
+            count=request.count,
+        )
         source = f"/project/{project_id}"
         headers = await _session_headers(page, profile_dir)
         response = await attempt.send(client, _post_request(spec[0], source, shell, headers, body))
-        submitted = _submitted(spec[0], response.text)
-        attempt.note_accepted(submitted.media_id, recover_hint=CLIP_RECOVER_HINT)
-        log.info(
-            "direct.video_post", status=response.status_code, workflow_id=submitted.workflow_id
+        submitted = _submitted_records(spec[0], response.text)
+        attempt.note_accepted(
+            [rec.media_id for rec in submitted],
+            recover_hint=CLIP_RECOVER_HINT,
         )
-        await _notify(job.on_started, submitted, project_id)
+        log.info(
+            "direct.video_post",
+            status=response.status_code,
+            workflow_id=submitted[0].workflow_id,
+            count=len(submitted),
+        )
+        for rec in submitted:
+            await _notify(job.on_started, rec, project_id)
         read = _reader(client, page, profile_dir, shell, source)
-        record = await _poll(read, submitted.workflow_id, job.poll_timeout_s, job.poll_interval_s)
-        local_path: Path | None = None
-        if job.download and record.is_done:
-            local_path = await _download(client, read, record, job.save)
+        records = (
+            [
+                await _poll(
+                    read,
+                    submitted[0].workflow_id,
+                    job.poll_timeout_s,
+                    job.poll_interval_s,
+                    fallback_media_id=submitted[0].media_id,
+                )
+            ]
+            if len(submitted) == 1
+            else await _poll_many(read, submitted, job.poll_timeout_s, job.poll_interval_s)
+        )
+        result = await _finish_video_results(client, read, records, project_id=project_id, job=job)
     log.info("direct.video", total_ms=int((time.perf_counter() - started) * 1000))
-    return VideoResult(
-        status=VideoStatus(
-            media_id=record.media_id,
-            status=(
-                "MEDIA_GENERATION_STATUS_SUCCESSFUL"
-                if record.is_done
-                else "MEDIA_GENERATION_STATUS_FAILED"
-            ),
-            error_message=None if record.is_done else record.failure_message,
-        ),
-        local_path=local_path,
-        project_id=project_id,
-        flow_operation_id=record.workflow_id,
-        workflow_id=record.workflow_id,
-        transport="direct_http",
-        sent_request=request,
-    )
+    return result
 
 
 async def selected_target(
@@ -195,7 +203,9 @@ def _submit_body(
     token: str,
     at: str,
 ) -> str:
-    ids = (str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper())
+    entry_ids = tuple(
+        (str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()) for _ in range(request.count)
+    )
     batch_id = str(uuid.uuid4()).upper()
     if start is None:
         return build_t2v_body(
@@ -206,7 +216,7 @@ def _submit_body(
             project_id=project_id,
             recaptcha_token=token,
             at_token=at,
-            request_ids=ids,
+            entry_request_ids=entry_ids,
             batch_id=batch_id,
         )
     return build_i2v_body(
@@ -218,7 +228,7 @@ def _submit_body(
         project_id=project_id,
         recaptcha_token=token,
         at_token=at,
-        request_ids=ids,
+        entry_request_ids=entry_ids,
         batch_id=batch_id,
     )
 
@@ -249,9 +259,23 @@ def _reader(
     return read
 
 
-def _submitted(rpcid: str, text: str) -> GenerationRecord:
+def _submitted_records(rpcid: str, text: str) -> list[GenerationRecord]:
     payloads = [payload for frame, payload in parse_frames(text) if frame == rpcid]
-    return generation_record(rpcid, payloads[0] if payloads else None)
+    records: list[GenerationRecord] = []
+    seen: set[tuple[str, str]] = set()
+    for payload in payloads:
+        try:
+            found = generation_records(rpcid, payload)
+        except WireFormatError:
+            continue
+        for rec in found:
+            key = (rec.workflow_id, rec.media_id)
+            if key not in seen:
+                seen.add(key)
+                records.append(rec)
+    if not records:
+        return generation_records(rpcid, payloads[0] if payloads else None)
+    return records
 
 
 async def _notify(
@@ -285,37 +309,187 @@ def _raise_on_refusal_frame(text: str, rpcid: str, what: str) -> None:
         )
 
 
+def _poll_step_records(
+    text: str,
+    pending: Sequence[str],
+    initial: dict[str, GenerationRecord],
+    latest: dict[str, GenerationRecord],
+    settled: dict[str, GenerationRecord],
+) -> None:
+    for wf in pending:
+        rec = existing_record(text, "jwpduf", wf) or failed_record(text, "jwpduf", wf)
+        if rec is None:
+            continue
+        resolved = rec if rec.media_id else replace(rec, media_id=initial[wf].media_id)
+        latest[wf] = resolved
+        if resolved.is_done or resolved.is_failed:
+            settled[wf] = resolved
+
+
 async def _poll(
     read: Callable[[str, object], Awaitable[str]],
     workflow_id: str,
     timeout_s: float,
     interval_s: float,
+    *,
+    fallback_media_id: str = "",
 ) -> GenerationRecord:
-    """``jwpduf`` until the record is done or failed; a stub (no media id) is neither.
+    """``jwpduf`` until one workflow record is done or failed; stubs (no media id) are neither."""
+    stub = GenerationRecord(
+        workflow_id=workflow_id, project_id="", media_id=fallback_media_id, status=None
+    )
+    return (await _poll_many(read, (stub,), timeout_s, interval_s))[0]
 
-    A refusal frame for ``jwpduf`` ends the poll (#1569). It comes after Flow accepted the
-    submit, so it may follow a billed request: ``maybe`` / ``reconcile``.
+
+async def _poll_many(
+    read: Callable[[str, object], Awaitable[str]],
+    submitted: Sequence[GenerationRecord],
+    timeout_s: float,
+    interval_s: float,
+) -> list[GenerationRecord]:
+    """``jwpduf`` until every submitted record is done or failed; stubs (no media id) are neither.
+
+    A refusal frame for ``jwpduf`` ends the poll (#1569). When ``len(submitted) > 1`` and the
+    deadline expires with at least one clip already terminal, completed clips are returned with
+    remaining ones left non-terminal so partial batches are preserved rather than discarded.
     """
+    order = [rec.workflow_id for rec in submitted]
+    initial = {rec.workflow_id: rec for rec in submitted}
+    latest = dict(initial)
+    settled: dict[str, GenerationRecord] = {}
     deadline = time.monotonic() + timeout_s
     polls = 0
     while True:
-        text = await read("jwpduf", [None, None, [[workflow_id]]])
+        pending = [wf for wf in order if wf not in settled]
+        text = await read("jwpduf", [None, None, [[wf] for wf in pending]])
         polls += 1
-        _raise_on_refusal_frame(text, "jwpduf", f"the status poll for {workflow_id}")
-        record = existing_record(text, "jwpduf", workflow_id) or failed_record(
-            text, "jwpduf", workflow_id
-        )
-        if record is not None and (record.is_done or record.is_failed):
-            log.info("direct.video_poll", polls=polls, done=record.is_done)
-            return record
-        if time.monotonic() >= deadline:
-            raise TransportTimeoutError(
-                detail=f"direct video {workflow_id} not finished after {timeout_s:.0f} s of jwpduf",
-                route="batchexecute:jwpduf",
-                next_action="reconcile",
-                remediation_hint=_RECONCILE_HINT,
+        _raise_on_refusal_frame(text, "jwpduf", f"the status poll for {', '.join(pending)}")
+        _poll_step_records(text, pending, initial, latest, settled)
+        if len(settled) == len(order):
+            log.info(
+                "direct.video_poll",
+                polls=polls,
+                done=all(r.is_done for r in settled.values()),
+                count=len(order),
             )
+            return [settled[wf] for wf in order]
+        if time.monotonic() >= deadline:
+            if not settled:
+                label = order[0] if len(order) == 1 else ", ".join(order)
+                raise TransportTimeoutError(
+                    detail=(
+                        f"direct video {label} not finished after {timeout_s:.0f} s of jwpduf"
+                    ),
+                    route="batchexecute:jwpduf",
+                    next_action="reconcile",
+                    remediation_hint=_RECONCILE_HINT,
+                )
+            log.info(
+                "direct.video_poll_partial",
+                polls=polls,
+                settled=len(settled),
+                total=len(order),
+            )
+            return [settled.get(wf, latest[wf]) for wf in order]
         await asyncio.sleep(interval_s)
+
+
+def _record_status(record: GenerationRecord) -> VideoStatus:
+    if record.is_done:
+        return VideoStatus(media_id=record.media_id, status="MEDIA_GENERATION_STATUS_SUCCESSFUL")
+    if record.is_failed:
+        return VideoStatus(
+            media_id=record.media_id,
+            status="MEDIA_GENERATION_STATUS_FAILED",
+            error_message=record.failure_message,
+        )
+    wire = (
+        "MEDIA_GENERATION_STATUS_ACTIVE"
+        if record.status == STATUS_RUNNING
+        else "MEDIA_GENERATION_STATUS_PENDING"
+    )
+    return VideoStatus(media_id=record.media_id, status=wire)
+
+
+def _variant_result(
+    record: GenerationRecord,
+    *,
+    project_id: str,
+    request: GenerateVideoRequest,
+    local_path: Path | None = None,
+    download_error: str | None = None,
+) -> VideoResult:
+    return VideoResult(
+        status=_record_status(record),
+        local_path=local_path,
+        project_id=project_id,
+        flow_operation_id=record.workflow_id,
+        workflow_id=record.workflow_id,
+        transport="direct_http",
+        sent_request=request,
+        download_error=download_error,
+    )
+
+
+async def _finish_video_results(
+    client: httpx.AsyncClient,
+    read: Callable[[str, object], Awaitable[str]],
+    records: Sequence[GenerationRecord],
+    *,
+    project_id: str,
+    job: VideoJob,
+) -> VideoResult:
+    """Download finished direct clip(s) and build the single- or multi-variant ``VideoResult``."""
+    if job.request.count == 1 and len(records) == 1:
+        record = records[0]
+        local_path: Path | None = None
+        if job.download and record.is_done:
+            local_path = await _download(client, read, record, job.save)
+        return _variant_result(
+            record, project_id=project_id, request=job.request, local_path=local_path
+        )
+
+    results: list[VideoResult] = []
+    download_errors: list[Exception] = []
+    for record in records:
+        if not record.is_done or not job.download:
+            results.append(_variant_result(record, project_id=project_id, request=job.request))
+            continue
+        try:
+            local_path = await _download(client, read, record, job.save)
+        except Exception as exc:  # noqa: BLE001 - preserve sibling clips on partial download failure
+            log.warning(
+                "direct.variant_download_failed",
+                media_id=record.media_id,
+                error=type(exc).__name__,
+            )
+            download_errors.append(exc)
+            results.append(
+                _variant_result(
+                    record,
+                    project_id=project_id,
+                    request=job.request,
+                    download_error=f"{type(exc).__name__}: {_first_line(exc)}",
+                )
+            )
+        else:
+            results.append(
+                _variant_result(
+                    record,
+                    project_id=project_id,
+                    request=job.request,
+                    local_path=local_path,
+                )
+            )
+    delivered = any(r.status.succeeded and r.download_error is None for r in results)
+    settled = all(r.is_done or r.is_failed for r in records)
+    if download_errors and not delivered and settled:
+        raise download_errors[0]
+    primary = next(
+        (r for r in results if r.status.succeeded and r.download_error is None),
+        results[0],
+    )
+    return replace(primary, variants=tuple(results))
 
 
 async def _download(

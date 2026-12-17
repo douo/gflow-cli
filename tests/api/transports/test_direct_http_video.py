@@ -1000,3 +1000,448 @@ async def test_unusual_activity_on_the_download_read_is_a_reconcile_refusal(tmp_
     assert (flow.count("YhhmEf"), flow.count("as29s")) == (1, 1)
     assert not any(e.startswith("GET flow-content") for e in flow.events)
     assert host.relaunches == []
+
+
+# --- 16:9 widescreen, duration=8, Omni I2V, and batch count=1..4 ---------------------
+
+
+_BATCH_WFS = (
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+    "44444444-4444-4444-8444-444444444444",
+)
+_BATCH_MEDIAS = (
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+)
+
+
+def _batch_rec(
+    wf: str,
+    media: str,
+    status: int,
+    *,
+    size: int | None = None,
+    url: str | None = None,
+    error: list[Any] | None = None,
+) -> list[Any]:
+    details: list[Any] = [None] * 14
+    details[8] = [status] if error is None else [status, None, error]
+    details[13] = size
+    return [wf, _PROJECT_UUID if media else None, media, None, None, details, [url]]
+
+
+def _video_url_for(wf: str) -> str:
+    return f"https://flow-content.google/video/{wf}?Expires=1&Signature=s"
+
+
+def _batch_flow(
+    *,
+    rpcid: str,
+    count: int = 4,
+    jwpduf: list[str] | None = None,
+    as29s_map: dict[str, str] | None = None,
+    download_fn: Any = None,
+    submit_replies: list[str] | None = None,
+) -> Flow:
+    wfs = _BATCH_WFS[:count]
+    medias = _BATCH_MEDIAS[:count]
+    submitted = submit_replies or [
+        _frame(rpcid, [[_batch_rec(wf, mid, 6) for wf, mid in zip(wfs, medias, strict=True)]])
+    ]
+    poll_replies = jwpduf or [
+        _frame(
+            "jwpduf",
+            [
+                [
+                    _batch_rec(wf, mid, 3, size=len(_MP4))
+                    for wf, mid in zip(wfs, medias, strict=True)
+                ]
+            ],
+        )
+    ]
+    per_wf_as29s = as29s_map or {
+        wf: _frame("as29s", [[_batch_rec(wf, mid, 3, size=len(_MP4), url=_video_url_for(wf))]])
+        for wf, mid in zip(wfs, medias, strict=True)
+    }
+
+    class BatchFlow(Flow):
+        def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.params.get("rpcids") == "as29s":
+                self.events.append("as29s")
+                body = _f_req(request.content)
+                self.bodies.setdefault("as29s", []).append(body)
+                wf_id = str(body[0])
+                return httpx.Response(200, text=per_wf_as29s[wf_id])
+            if request.method == "GET" and request.url.host != "flow.google.com":
+                self.events.append(f"GET {request.url.host}")
+                self.download_headers.append(request.headers)
+                if download_fn is not None:
+                    return download_fn(request)
+                return self.download()
+            return super().__call__(request)
+
+    return BatchFlow(
+        {
+            "YhhmEf": submitted if rpcid == "YhhmEf" else [_submitted()],
+            "eb1hJf": submitted if rpcid == "eb1hJf" else [_frame("eb1hJf", [[_record(6)]])],
+            "maseQ": [_maseq_reply(_UPLOADED)],
+            "jwpduf": poll_replies,
+            "as29s": [],
+        }
+    )
+
+
+def test_batch_t2v_and_i2v_frame_builders_emit_repeated_items_with_distinct_ids() -> None:
+    """count=1..4 encodes N items in payload[0], each with its own request_ids and one batch_id."""
+    pairs = (("A1", "A2"), ("B1", "B2"), ("C1", "C2"), ("D1", "D2"))
+    t2v_body = build_t2v_body(
+        prompt="waves",
+        wire_key="macaron_cookie_t2v_4s_360p",
+        aspect_slot=2,
+        duration=4,
+        project_id=_PROJECT,
+        recaptcha_token="TOK",
+        at_token="AT",
+        entry_request_ids=pairs,
+        batch_id="BATCH-1",
+    )
+    t2v_inner = _f_req(t2v_body.encode())
+    assert len(t2v_inner[0]) == 4
+    assert [item[4][4:] for item in t2v_inner[0]] == [list(p) for p in pairs]
+    assert all(item[1] == "macaron_cookie_t2v_4s_360p" and item[2] == 2 for item in t2v_inner[0])
+    assert all(item[7] == [4] for item in t2v_inner[0])
+    assert t2v_inner[2] == ["BATCH-1", 1]
+    assert t2v_inner[0][0][0] is not t2v_inner[0][1][0]
+
+    crop_16_9 = centred_crop(1024, 1024, aspect_slot=2)
+    i2v_body = build_i2v_body(
+        prompt="pan right",
+        wire_key="veo_3_1_i2v_lite",
+        aspect_slot=2,
+        start_media_id=_UPLOADED,
+        crop=crop_16_9,
+        project_id=_PROJECT,
+        recaptcha_token="TOK",
+        at_token="AT",
+        entry_request_ids=pairs[:3],
+        batch_id="BATCH-2",
+    )
+    i2v_inner = _f_req(i2v_body.encode())
+    assert len(i2v_inner[0]) == 3
+    assert [item[5][4:] for item in i2v_inner[0]] == [list(p) for p in pairs[:3]]
+    assert all(
+        item[1] == "veo_3_1_i2v_lite" and item[2] == 2 and len(item) == 6 for item in i2v_inner[0]
+    )
+    assert i2v_inner[0][0][4] == [None, _UPLOADED, None, None, None, crop_16_9]
+    assert i2v_inner[0][0][4] is not i2v_inner[0][1][4]
+    assert i2v_inner[2] == ["BATCH-2", 1]
+
+    with pytest.raises(ValueError, match="entry_request_ids"):
+        build_t2v_body(
+            prompt="x",
+            wire_key="macaron_cookie_t2v_4s_360p",
+            aspect_slot=2,
+            duration=4,
+            project_id=_PROJECT,
+            recaptcha_token="TOK",
+            at_token="AT",
+            entry_request_ids=(),
+            batch_id="B",
+        )
+    with pytest.raises(ValueError, match="not both"):
+        build_i2v_body(
+            prompt="x",
+            wire_key="veo_3_1_i2v_lite",
+            aspect_slot=2,
+            start_media_id=_UPLOADED,
+            crop=crop_16_9,
+            project_id=_PROJECT,
+            recaptcha_token="TOK",
+            at_token="AT",
+            request_ids=("U1", "U2"),
+            entry_request_ids=pairs[:2],
+            batch_id="B",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duration", [None, 8])
+async def test_direct_i2v_veo_lite_16_9_uses_aspect_slot_2_and_landscape_crop(
+    tmp_path: Path, duration: int | None
+) -> None:
+    """Veo 3.1 Lite I2V at 16:9 sends aspect_slot=2 with a 16:9 centred crop for duration None|8."""
+    start = _png(tmp_path, width=1024, height=1024)
+    flow = _happy()
+    req = GenerateVideoRequest(
+        prompt="wide establishing pan",
+        mode=Mode.I2V,
+        model=VideoModel.VEO_3_1_LITE,
+        duration=duration,
+        aspect=Aspect.LANDSCAPE,
+        start_image=start,
+    )
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req, project_id=_PROJECT, out_dir=tmp_path
+    )
+    assert result.status.succeeded
+    assert result.variants == ()
+    assert result.local_path is not None and result.local_path.read_bytes() == _MP4
+    assert flow.count("maseQ") == 1
+    assert flow.count("eb1hJf") == 1
+    item = flow.bodies["eb1hJf"][0][0][0]
+    assert item[1] == "veo_3_1_i2v_lite"
+    assert item[2] == 2
+    assert len(item) == 6  # no trailing duration slot on eb1hJf
+    assert item[4] == [None, _UPLOADED, None, None, None, centred_crop(1024, 1024, aspect_slot=2)]
+
+
+@pytest.mark.asyncio
+async def test_direct_i2v_omni_720p_16_9_sends_catalog_wire_key(tmp_path: Path) -> None:
+    """Omni 1.2 Flash I2V 8s 720p 16:9 sends macaron_cookie_i2v_8s at aspect_slot=2."""
+    start = _png(tmp_path, width=1920, height=1080)
+    flow = _happy()
+    req = GenerateVideoRequest(
+        prompt="rain on neon",
+        mode=Mode.I2V,
+        model=VideoModel.OMNI_1_2_FLASH,
+        duration=8,
+        resolution="720p",
+        aspect=Aspect.LANDSCAPE,
+        start_image=start,
+    )
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req, project_id=_PROJECT, out_dir=tmp_path
+    )
+    assert result.status.succeeded
+    item = flow.bodies["eb1hJf"][0][0][0]
+    assert item[1] == "macaron_cookie_i2v_8s"
+    assert item[2] == 2
+    assert len(item) == 6
+    assert item[4] == [None, _UPLOADED, None, None, None, centred_crop(1920, 1080, aspect_slot=2)]
+
+
+@pytest.mark.asyncio
+async def test_direct_i2v_batch_count_4_submits_once_polls_incrementally_and_downloads_all(
+    tmp_path: Path,
+) -> None:
+    """count=4 I2V uploads once, posts 4 items in 1 eb1hJf, shrinks jwpduf polls, saves 4 clips."""
+    start = _png(tmp_path, width=1280, height=720)
+    poll_1 = _frame(
+        "jwpduf",
+        [
+            [
+                _batch_rec(_BATCH_WFS[0], _BATCH_MEDIAS[0], 3, size=len(_MP4)),
+                _batch_rec(_BATCH_WFS[1], _BATCH_MEDIAS[1], 2),
+                _batch_rec(_BATCH_WFS[2], _BATCH_MEDIAS[2], 3, size=len(_MP4)),
+                _batch_rec(_BATCH_WFS[3], _BATCH_MEDIAS[3], 6),
+            ]
+        ],
+    )
+    poll_2 = _frame(
+        "jwpduf",
+        [
+            [
+                _batch_rec(_BATCH_WFS[1], _BATCH_MEDIAS[1], 3, size=len(_MP4)),
+                _batch_rec(_BATCH_WFS[3], _BATCH_MEDIAS[3], 3, size=len(_MP4)),
+            ]
+        ],
+    )
+    flow = _batch_flow(rpcid="eb1hJf", count=4, jwpduf=[poll_1, poll_2])
+    started_ids: list[str] = []
+    req = GenerateVideoRequest(
+        prompt="four takes",
+        mode=Mode.I2V,
+        model=VideoModel.VEO_3_1_LITE,
+        duration=8,
+        aspect=Aspect.LANDSCAPE,
+        count=4,
+        start_image=start,
+    )
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req,
+        project_id=_PROJECT,
+        out_dir=tmp_path,
+        on_started=lambda s: started_ids.append(s.media_id),
+    )
+
+    assert flow.count("maseQ") == 1
+    assert flow.count("eb1hJf") == 1
+    items = flow.bodies["eb1hJf"][0][0]
+    assert len(items) == 4
+    req_id_pairs = [tuple(item[5][4:]) for item in items]
+    assert len(set(req_id_pairs)) == 4
+    assert started_ids == list(_BATCH_MEDIAS)
+
+    # First poll asks for all 4; second poll asks only for the 2 still pending.
+    assert flow.bodies["jwpduf"][0] == [None, None, [[wf] for wf in _BATCH_WFS]]
+    assert flow.bodies["jwpduf"][1] == [None, None, [[_BATCH_WFS[1]], [_BATCH_WFS[3]]]]
+    assert flow.count("as29s") == 4
+
+    assert len(result.variants) == 4
+    assert [v.status.media_id for v in result.variants] == list(_BATCH_MEDIAS)
+    assert all(v.status.succeeded and v.local_path is not None for v in result.variants)
+    assert len({v.local_path for v in result.variants}) == 4
+    assert result.status.media_id == _BATCH_MEDIAS[0]
+
+
+@pytest.mark.asyncio
+async def test_direct_t2v_batch_count_2_stamps_visibility_on_variants_via_client(
+    tmp_path: Path,
+) -> None:
+    """FlowApiClient._observed propagates visibility and retried onto every variant."""
+    flow = _batch_flow(rpcid="YhhmEf", count=2)
+    req = replace(_OMNI_T2V, aspect=Aspect.LANDSCAPE, count=2)
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req, project_id=_PROJECT, out_dir=tmp_path
+    )
+    assert flow.count("YhhmEf") == 1
+    assert len(flow.bodies["YhhmEf"][0][0]) == 2
+    assert len(result.variants) == 2
+
+    client = FlowApiClient(profile_dir=tmp_path, visibility=BrowserVisibility.HEADLESS)
+    stamped = client._observed(result, retried=True)
+    assert (stamped.visibility, stamped.retried) == ("headless", True)
+    assert all((v.visibility, v.retried) == ("headless", True) for v in stamped.variants)
+
+
+@pytest.mark.asyncio
+async def test_direct_video_batch_partial_poll_preserves_settled_clips(tmp_path: Path) -> None:
+    """At timeout, if >=1 clip settled, return partial variants instead of raising timeout."""
+    poll_partial = _frame(
+        "jwpduf",
+        [
+            [
+                _batch_rec(_BATCH_WFS[0], _BATCH_MEDIAS[0], 3, size=len(_MP4)),
+                _batch_rec(_BATCH_WFS[1], _BATCH_MEDIAS[1], 4, error=["POLICY_BLOCK"]),
+                _batch_rec(_BATCH_WFS[2], _BATCH_MEDIAS[2], 3, size=len(_MP4)),
+                _batch_rec(_BATCH_WFS[3], _BATCH_MEDIAS[3], 2),  # STATUS_RUNNING
+            ]
+        ],
+    )
+    flow = _batch_flow(rpcid="YhhmEf", count=4, jwpduf=[poll_partial])
+    req = replace(_OMNI_T2V, count=4)
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req, project_id=_PROJECT, out_dir=tmp_path, poll_timeout_s=0.0
+    )
+
+    assert len(result.variants) == 4
+    assert result.variants[0].status.succeeded and result.variants[0].local_path is not None
+    assert (
+        result.variants[1].status.is_terminal
+        and not result.variants[1].status.succeeded
+        and result.variants[1].local_path is None
+    )
+    assert result.variants[2].status.succeeded and result.variants[2].local_path is not None
+    assert not result.variants[3].status.is_terminal
+    assert result.variants[3].status.status == "MEDIA_GENERATION_STATUS_ACTIVE"
+    assert flow.count("as29s") == 2
+
+
+@pytest.mark.asyncio
+async def test_direct_video_batch_all_pending_timeout_attaches_all_accepted_ids(
+    tmp_path: Path,
+) -> None:
+    """When 0 clips settle before timeout, raise Indeterminate with all accepted media_ids."""
+    still_running = _frame(
+        "jwpduf",
+        [[_batch_rec(wf, mid, 2) for wf, mid in zip(_BATCH_WFS, _BATCH_MEDIAS, strict=True)]],
+    )
+    flow = _batch_flow(rpcid="YhhmEf", count=4, jwpduf=[still_running])
+    req = replace(_OMNI_T2V, count=4)
+    with pytest.raises(DirectAttemptEnded) as caught:
+        await _transport(tmp_path, flow).generate_video(
+            request=req, project_id=_PROJECT, out_dir=tmp_path, poll_timeout_s=0.0
+        )
+    assert isinstance(caught.value.outcome, Indeterminate)
+    assert isinstance(caught.value.error, TransportTimeoutError)
+    assert caught.value.error.completed_media_ids == list(_BATCH_MEDIAS)
+
+
+@pytest.mark.asyncio
+async def test_direct_video_batch_partial_download_failure_keeps_sibling_clips(
+    tmp_path: Path,
+) -> None:
+    """One bad mp4 download records download_error on that variant while keeping its siblings."""
+
+    def fail_fourth(request: httpx.Request) -> httpx.Response:
+        if _BATCH_WFS[3] in str(request.url):
+            return httpx.Response(500, content=b"boom")
+        return httpx.Response(200, content=_MP4)
+
+    flow = _batch_flow(rpcid="YhhmEf", count=4, download_fn=fail_fourth)
+    req = replace(_OMNI_T2V, count=4)
+    result = await _transport(tmp_path, flow).generate_video(
+        request=req, project_id=_PROJECT, out_dir=tmp_path
+    )
+    assert len(result.variants) == 4
+    delivered = [v for v in result.variants if v.status.succeeded and v.download_error is None]
+    assert len(delivered) == 3
+    assert result.variants[3].download_error is not None
+    assert "MediaDownloadError" in result.variants[3].download_error
+
+
+@pytest.mark.asyncio
+async def test_direct_video_batch_all_downloads_failing_attaches_all_accepted_ids(
+    tmp_path: Path,
+) -> None:
+    """When every settled clip fails to download, Indeterminate carries all accepted media_ids."""
+    flow = _batch_flow(
+        rpcid="YhhmEf", count=2, download_fn=lambda _req: httpx.Response(502, content=b"err")
+    )
+    req = replace(_OMNI_T2V, count=2)
+    with pytest.raises(DirectAttemptEnded) as caught:
+        await _transport(tmp_path, flow).generate_video(
+            request=req, project_id=_PROJECT, out_dir=tmp_path
+        )
+    assert isinstance(caught.value.outcome, Indeterminate)
+    assert isinstance(caught.value.error, MediaDownloadError)
+    assert caught.value.error.completed_media_ids == list(_BATCH_MEDIAS[:2])
+
+
+@pytest.mark.asyncio
+async def test_direct_i2v_batch_refusal_retries_once_reusing_single_maseq_upload(
+    tmp_path: Path,
+) -> None:
+    """UNUSUAL_ACTIVITY on eb1hJf count=4 retries once and reuses the single maseQ upload."""
+    start = _png(tmp_path, width=1280, height=720)
+    ok_submit = _frame(
+        "eb1hJf",
+        [[_batch_rec(wf, mid, 6) for wf, mid in zip(_BATCH_WFS, _BATCH_MEDIAS, strict=True)]],
+    )
+    flow = _batch_flow(
+        rpcid="eb1hJf",
+        count=4,
+        submit_replies=[_error_frame("eb1hJf", UNUSUAL_ACTIVITY_REASON), ok_submit],
+    )
+    transport = _transport(tmp_path, flow)
+    host = FakeHost()
+    uploads: dict[Path, str] = {}
+    req = GenerateVideoRequest(
+        prompt="retry batch",
+        mode=Mode.I2V,
+        model=VideoModel.VEO_3_1_LITE,
+        aspect=Aspect.LANDSCAPE,
+        count=4,
+        start_image=start,
+    )
+    result = await run_with_retry(
+        host,
+        direct=lambda before: transport.generate_video(
+            request=req,
+            project_id=_PROJECT,
+            out_dir=tmp_path,
+            on_before_submit=before,
+            frame_uploads=uploads,
+        ),
+        ui=AsyncMock(side_effect=AssertionError("the UI path must not run")),
+        setting=VisibilitySetting.AUTO,
+    )
+    assert len(host.relaunches) == 1
+    assert flow.count("maseQ") == 1
+    assert flow.count("eb1hJf") == 2
+    assert len(result.variants) == 4
+    assert all(v.status.succeeded for v in result.variants)

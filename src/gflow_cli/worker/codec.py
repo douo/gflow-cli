@@ -505,7 +505,11 @@ def task_partial(task: QueueTask) -> dict[str, Any]:
         return {"status": "completed"} | movie_task_reply(
             task.payload, finished=True, task_id=task.task_id
         )
-    if task.task_type in _VIDEO_EDIT_TASK_TYPES:
+    if task.task_type in _VIDEO_EDIT_TASK_TYPES or (
+        task.task_type in _VIDEO_TASK_TYPES
+        and isinstance(task.checkpoint, dict)
+        and isinstance(cast(_JsonObject, task.checkpoint).get("variant_results"), list)
+    ):
         return _video_edit_task_partial(task)
     checkpoint: object = task.checkpoint
     requested: object = task.payload.get("count", 1)

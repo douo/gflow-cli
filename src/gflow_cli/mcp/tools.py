@@ -64,6 +64,7 @@ from gflow_cli.errors import (
     is_retryable,
     outcome_members,
 )
+from gflow_cli.mcp import generation_params as _gp
 from gflow_cli.mcp.auth_status_errors import auth_status_error
 from gflow_cli.mcp.envelope_status import outcome_of
 from gflow_cli.mcp.generation_params import BrowserVisibilityParam, VideoPayloadInputs
@@ -501,9 +502,8 @@ def _completed_outputs(
     ) or repo.get_asset_by_flow_media_id(profile, task.flow_media_id)
     if not output_assets and asset is not None:
         output_assets = [asset]
-    raw_req = task.payload.get("count", 1) if task.task_type == "edit" else 1
     files, fallback = codec.partition_output_files(
-        output_assets, cp, requested=raw_req if type(raw_req) is int else 1
+        output_assets, cp, requested=_gp.requested_output_count(task.task_type, task.payload, cp)
     )
     extra = _path_fields(asset, task.payload.get("provider"))
     if fallback:
@@ -712,18 +712,13 @@ def _confined_output_file(output: str) -> str | dict[str, Any]:
 
 
 def _resolve_out_file(
-    out_file: str | None, *, local_only: bool = False
+    out_file: str | None, *, local_only: bool = False, count: int = 1
 ) -> str | None | dict[str, Any]:
-    """The confined file path from ``out_file`` (#1158).
-
-    Refuses a local file under cloud storage when ``local_only``,
-    and returns a 400 envelope or the path.
-    """
-    if out_file is None:
-        return None
-    if local_only:
+    """Confined file path from ``out_file`` (#1158); refuses cloud storage when local_only."""
+    if out_file is not None and local_only:
         refuse_cloud_storage_for_local_file(get_settings().storage_uri, "out_file")
-    return _confined_output_file(out_file)
+    res = None if out_file is None else _confined_output_file(out_file)
+    return _gp.validate_video_output(res, count, _confined_output_file)
 
 
 def _video_clip_as_reference() -> dict[str, Any]:
@@ -1181,7 +1176,7 @@ async def gflow_generate_video(  # NOSONAR
     if max_credits is not None and max_credits < 0:
         return _bad_param("Invalid max_credits", "max_credits must be >= 0.")
     # #1008: a video moved to a local file cannot live in a cloud bucket.
-    if isinstance(resolved := _resolve_out_file(out_file, local_only=True), dict):
+    if isinstance(resolved := _resolve_out_file(out_file, local_only=True, count=count), dict):
         return resolved
     output = resolved
     if ui_mode is not None:
