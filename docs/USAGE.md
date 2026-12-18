@@ -178,6 +178,12 @@ gflow auth status [--profile NAME]
 gflow auth renew [--profile NAME | --all] [--json]
 gflow auth list [--json]
 gflow auth use NAME              # make NAME the default profile
+gflow auth pool                  # show rotation pool and cooldown status
+gflow auth pool status [--json]  # show configured pool, standing projects, and cooldowns
+gflow auth pool set NAME...      # configure ordered multi-profile rotation pool
+gflow auth pool add NAME         # append NAME to the rotation pool
+gflow auth pool remove NAME      # remove NAME from the rotation pool
+gflow auth pool clear [--cooldowns-only]  # reset cooldowns (and optionally clear pool)
 gflow auth logout [--profile NAME] [--yes]   # delete a saved session (asks first)
 gflow auth accept-upload-terms [--profile NAME]   # the account owner records Flow's video upload terms
 ```

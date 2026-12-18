@@ -405,6 +405,9 @@ def auth_login(
         console.print(f"[red]Unexpected error during login: {escape(str(e))}[/red]")
         sys.exit(1)
     console.print(f"[green]Session saved.[/green] Profile dir: {pdir}")
+    from gflow_cli.services.profile_pool import pool_manager
+
+    pool_manager.clear_profile(name)
     telemetry.maybe_show_notice()
 
     # Auto-rename an opaque "default" profile to the email local-part on first
@@ -824,6 +827,126 @@ def auth_use(name: str) -> None:
     console.print(
         f"[green]Default profile set to[/green] [bold]{name}[/bold]\n[dim]Persisted in {cfg}[/dim]",
     )
+
+
+@spends_credits(False)
+@auth.group("pool", invoke_without_command=True)
+@click.pass_context
+def auth_pool(ctx: click.Context) -> None:
+    """Manage multi-profile cooldown rotation pool."""
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(auth_pool_status)
+
+
+@spends_credits(False)
+@auth_pool.command("status")
+@output_format_option()
+def auth_pool_status(output_format: str, as_json: bool) -> None:
+    """Show configured profile pool, standing projects, and cooldown state."""
+    from gflow_cli.services.profile_pool import configured_pool_names, pool_manager
+
+    settings = get_settings()
+    names = configured_pool_names(settings=settings)
+    if not names:
+        default_name = profile_store.get_default_profile()
+        names = [default_name] if default_name else [p.name for p in profile_store.list_profiles()]
+    snap = pool_manager.snapshot(names, db_path=settings.resolved_db_path())
+    snap["configured"] = bool(configured_pool_names(settings=settings))
+    if output_format == "json":
+        import json
+
+        click.echo(json.dumps(snap))
+        return
+    if output_format == "id":
+        for name in snap["profiles"]:
+            click.echo(name)
+        return
+    mode = "active" if snap["configured"] and len(snap["profiles"]) >= 2 else "single-profile"
+    console.print(f"[bold]Profile pool[/bold] ({mode}): {', '.join(snap['profiles']) or '(none)'}")
+    for member in snap["members"]:
+        parts: list[str] = []
+        for scope_name in ("image", "video"):
+            sc = member["scopes"][scope_name]
+            if sc["state"] == "cooling":
+                parts.append(
+                    f"{scope_name}=cooling({sc.get('kind', 'risk')}, {sc['remaining_seconds']}s)"
+                )
+            else:
+                extra = f" streak={sc['risk_streak']}" if sc.get("risk_streak") else ""
+                parts.append(f"{scope_name}=ready{extra}")
+        proj = member.get("standing_project") or "(none)"
+        console.print(f"  - [bold]{member['profile']}[/bold]: {' | '.join(parts)} | project={proj}")
+
+
+@spends_credits(False)
+@auth_pool.command("set")
+@click.argument("names", nargs=-1, required=True)
+def auth_pool_set(names: tuple[str, ...]) -> None:
+    """Set the ordered list of profiles in the rotation pool."""
+    try:
+        cfg = profile_store.set_profile_pool(list(names))
+    except (FileNotFoundError, ValueError) as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        sys.exit(2)
+    pool = profile_store.get_configured_profile_pool()
+    console.print(
+        f"[green]Profile pool set to[/green] [bold]{', '.join(pool)}[/bold]\n"
+        f"[dim]Persisted in {cfg}[/dim]"
+    )
+
+
+@spends_credits(False)
+@auth_pool.command("add")
+@click.argument("name")
+def auth_pool_add(name: str) -> None:
+    """Append NAME to the rotation pool (includes current default if pool was empty)."""
+    current = profile_store.get_configured_profile_pool()
+    if not current:
+        default_name = profile_store.get_default_profile()
+        if default_name:
+            current = [default_name]
+    updated = [*current, name]
+    try:
+        cfg = profile_store.set_profile_pool(updated)
+    except (FileNotFoundError, ValueError) as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        sys.exit(2)
+    pool = profile_store.get_configured_profile_pool()
+    console.print(
+        f"[green]Profile pool updated:[/green] [bold]{', '.join(pool)}[/bold]\n"
+        f"[dim]Persisted in {cfg}[/dim]"
+    )
+
+
+@spends_credits(False)
+@auth_pool.command("remove")
+@click.argument("name")
+def auth_pool_remove(name: str) -> None:
+    """Remove NAME from the rotation pool."""
+    current = profile_store.get_configured_profile_pool()
+    updated = [n for n in current if n != name]
+    profile_store.set_profile_pool(updated)
+    active_label = ", ".join(updated) or "(none)"
+    console.print(f"[yellow]Removed '{name}' from pool.[/yellow] Active pool: {active_label}")
+
+
+@spends_credits(False)
+@auth_pool.command("clear")
+@click.option(
+    "--cooldowns-only",
+    is_flag=True,
+    help="Only reset cooldown timers without clearing configured pool membership.",
+)
+def auth_pool_clear(cooldowns_only: bool) -> None:
+    """Clear cooldown timers (and optionally the configured profile pool)."""
+    from gflow_cli.services.profile_pool import pool_manager
+
+    pool_manager.clear_profile(None)
+    if not cooldowns_only:
+        profile_store.clear_profile_pool()
+        console.print("[yellow]Cleared profile pool and all cooldown timers.[/yellow]")
+    else:
+        console.print("[green]Cleared all profile cooldown timers.[/green]")
 
 
 @spends_credits(False)

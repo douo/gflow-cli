@@ -333,13 +333,16 @@ async def gflow_generate_image(
     if tool_specs:
         payload["tool_specs"] = list(tool_specs)
 
-    result = await common._run_generation_task(
-        profile=resolved_profile,
-        task_type=task_type,
-        payload=payload,
-        wait=wait,
-    )
+    with common._pool_rotation_scope(profile == _DEFAULT_PROFILE):
+        result = await common._run_generation_task(
+            profile=resolved_profile,
+            task_type=task_type,
+            payload=payload,
+            wait=wait,
+        )
 
+    actual_profile = result.get("profile") or resolved_profile
+    actual_project = result.get("flow_project_id") or project
     # Annotate the result with the original request parameters for context.
     result["params"] = {
         "prompt": prompt,
@@ -349,8 +352,8 @@ async def gflow_generate_image(
         "reference_images": reference_images,
         "tools": tools or [],
         "tool_specs": list(tool_specs),
-        "profile": resolved_profile,
+        "profile": actual_profile,
         "requested_profile": profile,
-        "project": project,
+        "project": actual_project,
     }
     return result

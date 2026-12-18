@@ -38,6 +38,7 @@ SAMPLES = {
     "GFLOW_CLI_LLM_API_KEY": "sk-test 'q' #1 \\ end",
     "GFLOW_CLI_GEMINI_TTS_API_KEY": "AIza-test-1234567890",
     "GFLOW_CLI_GEMINI_MEDIA_API_KEY": "AIza-media-1234567890",
+    "GFLOW_CLI_PROFILE_POOL": "flow-main,flow-2",
     "GFLOW_CLI_GEMINI_STORE": "false",
     "ELEVENLABS_API_KEY": "sk-test-elevenlabs-1234",
     "GFLOW_CLI_LLM_MODEL": "vendor/model name",
@@ -112,6 +113,7 @@ ALWAYS_VALID = {
     "GFLOW_CLI_BROWSER_WINDOW_POSITION",
     "GFLOW_CLI_LOCALE",
     "GFLOW_CLI_DAEMON_TOKEN",
+    "GFLOW_CLI_PROFILE_POOL",
     "GFLOW_MCP_NO_SPEND",
 }
 CRLF_HOME = b"# machine settings\r\nGFLOW_CLI_CONCURRENCY=2\r\n"

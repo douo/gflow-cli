@@ -196,6 +196,92 @@ def clear_default_profile() -> None:
         cfg.unlink()
 
 
+def parse_profile_pool(raw: object) -> list[str]:
+    """Parse a profile pool from a comma-separated string or list of strings.
+
+    Deduplicates while preserving order and validates every name against
+    ``_SAFE_PROFILE_NAME_RE``.
+    """
+    items: list[str] = []
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    elif isinstance(raw, list):
+        raw_list = cast("list[object]", raw)
+        items = [part.strip() for part in raw_list if isinstance(part, str)]
+    else:
+        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in items:
+        if not name:
+            continue
+        if not _SAFE_PROFILE_NAME_RE.match(name):
+            msg = (
+                f"Profile name {name!r} in profile_pool contains invalid characters. "
+                "Use only letters, digits, hyphens, and underscores (max 128 chars)."
+            )
+            raise ValueError(msg)
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def get_configured_profile_pool(root: Path | None = None) -> list[str]:
+    """Return the persisted ``profile_pool`` names from config.toml (empty if unset)."""
+    cfg = _load_config(root)
+    raw = cfg.get("profile_pool")
+    if raw is None:
+        return []
+    try:
+        return parse_profile_pool(raw)
+    except ValueError:
+        return []
+
+
+def set_profile_pool(names: list[str], root: Path | None = None) -> Path:
+    """Persist ``profile_pool`` as a comma-separated string in config.toml.
+
+    Validates every profile name and checks its profile dir exists on disk.
+    Passing an empty list removes ``profile_pool`` from config.toml.
+    """
+    parsed = parse_profile_pool(names)
+    base = root or default_profile_root()
+    for name in parsed:
+        pdir = base / f"{PROFILE_DIR_PREFIX}{name}" if root is not None else profile_dir(name)
+        if not pdir.exists():
+            msg = f"Profile dir not found: {pdir}\nRun `gflow auth login --profile {name}` first."
+            raise FileNotFoundError(msg)
+    cfg = config_path(root)
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    existing = _load_config(root)
+    if parsed:
+        existing["profile_pool"] = ",".join(parsed)
+    else:
+        existing.pop("profile_pool", None)
+    if existing:
+        cfg.write_text(_dump_config(existing), encoding="utf-8")
+    elif cfg.exists():
+        cfg.unlink()
+    return cfg
+
+
+def clear_profile_pool(root: Path | None = None) -> None:
+    """Remove ``profile_pool`` from config.toml, preserving other keys."""
+    cfg = config_path(root)
+    if not cfg.exists():
+        return
+    existing = _load_config(root)
+    if "profile_pool" not in existing:
+        return
+    existing.pop("profile_pool", None)
+    if existing:
+        cfg.write_text(_dump_config(existing), encoding="utf-8")
+    else:
+        cfg.unlink()
+
+
 def rename_profile(old_name: str, new_name: str) -> Path:
     """Rename a profile directory. Returns the new profile dir path.
 
@@ -225,15 +311,23 @@ def rename_profile(old_name: str, new_name: str) -> Path:
             msg,
         )
     old_dir.rename(new_dir)
-    if _read_default_profile_name() == old_name:
-        existing = _load_config()
+    existing = _load_config()
+    changed = False
+    if existing.get("default_profile") == old_name:
         existing["default_profile"] = new_name
+        changed = True
+    pool = get_configured_profile_pool()
+    if old_name in pool:
+        updated_pool = [new_name if n == old_name else n for n in pool]
+        existing["profile_pool"] = ",".join(dict.fromkeys(updated_pool))
+        changed = True
+    if changed:
         config_path().write_text(_dump_config(existing), encoding="utf-8")
     return new_dir
 
 
 def delete_profile(name: str) -> Path:
-    """Hard-delete the profile dir. Clears it as default if it was set."""
+    """Hard-delete the profile dir. Clears it as default and removes from profile_pool."""
     pdir = profile_dir(name)
     if not pdir.exists():
         msg = f"Profile dir not found: {pdir}"
@@ -241,6 +335,13 @@ def delete_profile(name: str) -> Path:
     shutil.rmtree(pdir, ignore_errors=False)
     if _read_default_profile_name() == name:
         clear_default_profile()
+    pool = get_configured_profile_pool()
+    if name in pool:
+        remaining = [n for n in pool if n != name]
+        if remaining:
+            set_profile_pool(remaining)
+        else:
+            clear_profile_pool()
     return pdir
 
 

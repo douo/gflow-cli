@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -27,12 +28,37 @@ log = structlog.get_logger(__name__)
 #: The composer's saved picker state on flow.google.com (spike 2026-11-27-selected-video-model).
 PROMPT_BOX_SETTINGS_KEY = "flow-prompt-box-settings"
 
+_CH_PLATFORM: dict[str, str] = {
+    "win32": "Windows",
+    "darwin": "macOS",
+    "linux": "Linux",
+}
+
+
+def _profile_client_hints(profile_dir: Path) -> dict[str, str]:
+    """Derive standard Chrome Client Hints matching ``flow_wire.user_agent(profile_dir)``.
+
+    Uses the real Chrome major version persisted in ``profile_dir`` (no extra
+    ``page.evaluate`` round-trips and zero collision with page mocks).
+    """
+    version = flow_wire.profile_last_version(profile_dir)
+    major = version.split(".", 1)[0] if version else ""
+    if not major.isdigit():
+        return {}
+    platform = _CH_PLATFORM.get(sys.platform, "Linux")
+    return {
+        "sec-ch-ua": f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not_A Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": f'"{platform}"',
+    }
+
 
 async def _session_headers(page: Page, profile_dir: Path) -> dict[str, str]:
     """Read path: the live browser's cookies (the on-disk store is locked while Chrome
-    holds the profile) and the profile's own user agent. Read without a URL filter and
-    matched by domain: a URL filter also drops path-scoped cookies (#222). Called before
-    every request, never cached: cookies rotate in a long-lived process."""
+    holds the profile), the profile's own Chrome User-Agent, and matching Client Hints.
+    Read without a URL filter and matched by domain: a URL filter also drops path-scoped
+    cookies (#222). Called before every request, never cached: cookies rotate in a
+    long-lived process."""
     try:
         cookies = await page.context.cookies()
     except Exception as exc:
@@ -49,6 +75,7 @@ async def _session_headers(page: Page, profile_dir: Path) -> dict[str, str]:
     headers = {"accept-language": "en-US,en;q=0.9", "cookie": cookie_header}
     if ua := flow_wire.user_agent(profile_dir):
         headers["user-agent"] = ua
+        headers.update(_profile_client_hints(profile_dir))
     return headers
 
 

@@ -20,6 +20,8 @@ concurrently (the claim still prevents double-executing one task).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import functools
 import time
 import uuid
@@ -91,6 +93,17 @@ from gflow_cli.profile_store import (
 from gflow_cli.services.credits import inspect_all_profiles as inspect_all_credit_profiles
 from gflow_cli.services.credits import inspect_profile as inspect_credit_profile
 from gflow_cli.services.media_recovery import download_media
+from gflow_cli.services.profile_pool import (
+    active_pool_profiles,
+    all_cooling_error_envelope,
+    can_rotate_payload,
+    classify_pool_failure,
+    configured_pool_names,
+    pool_manager,
+    project_owner_profile,
+    resolve_project_for_profile,
+    scope_for_task_type,
+)
 from gflow_cli.services.provider_media import refuse_provider_media, validate_payload_provider_media
 from gflow_cli.storage import refuse_cloud_storage_for_local_file
 from gflow_cli.worker import codec
@@ -464,10 +477,30 @@ async def _run_detached(profile: str, task_id: str, db_path: Path) -> None:
     log.info("mcp.task.detached_started", task_id=task_id, profile=profile)
     try:  # run_task owns its telemetry scope after the tool call has returned (#1326)
         await _execute_claimed(profile, task_id, db_path)
+        _record_detached_pool_outcome(profile, task_id, db_path)
     except Exception as exc:
         # The error class only: a payload or exception locals can carry prompts.
         log.error("mcp.task.detached_failed", task_id=task_id, error_class=type(exc).__name__)
         _settle_unfinished(task_id, db_path, "crashed")
+
+
+def _record_detached_pool_outcome(profile: str, task_id: str, db_path: Path) -> None:
+    """Update pool cooldown state once a ``wait=false`` task finishes."""
+    try:
+        with DataStore.open(db_path) as store:
+            row = QueueRepository(store).get_task(task_id)
+        if row is None or row.payload.get("provider") == "gemini":
+            return
+        scope = scope_for_task_type(row.task_type)
+        model = row.payload.get("model") if isinstance(row.payload.get("model"), str) else None
+        if row.status == "completed":
+            pool_manager.record_success(profile, scope, model=model)
+            return
+        kind, reason = classify_pool_failure({"status": row.status, "error": row.error})
+        if kind is not None:
+            pool_manager.record_failure(profile, scope, kind, model=model, reason=reason)
+    except Exception as exc:  # noqa: BLE001 - cooldown bookkeeping never crashes detached job
+        log.warning("mcp.pool.detached_record_failed", task_id=task_id, error=type(exc).__name__)
 
 
 def _settle_unfinished(task_id: str, db_path: Path, reason: str) -> None:
@@ -591,19 +624,14 @@ def task_payload(profile: str, task_id: str, db_path: Path) -> dict[str, Any]:
     )
 
 
-async def _run_generation_task(
+async def _execute_single_generation(
     *,
     profile: str,
     task_type: str,
     payload: dict[str, Any],
-    wait: bool = True,
+    wait: bool,
 ) -> dict[str, Any]:
-    """Enqueue a generation task and either return handle immediately or wait for completion."""
-    visibility = _browser_visibility(payload.pop("browser_visibility", None))
-    if isinstance(visibility, dict):
-        return visibility
-    if visibility is not None:
-        payload["browser_visibility"] = visibility
+    """Enqueue and run a generation task on one specific ``profile``."""
     if not wait:
         handle = _enqueue_generation_task(
             profile=profile,
@@ -622,7 +650,6 @@ async def _run_generation_task(
 
     settings = get_settings()
     db_path = settings.resolved_db_path()
-
     task_id = str(uuid.uuid4())
 
     try:
@@ -664,22 +691,197 @@ async def _run_generation_task(
         )
 
         await _execute_claimed(profile, task_id, db_path)
-        return task_payload(profile, task_id, db_path)
+        result = task_payload(profile, task_id, db_path)
 
     except GFlowError as exc:
         log.error("mcp.tool.gflow_error", task_id=task_id, error=str(exc))
-        return {
+        result = {
             "status": "error",
             "task_id": task_id,
             "error": _gflow_error_dict(exc),
         }
     except Exception as exc:
         log.exception("mcp.tool.unexpected_error", task_id=task_id, exc_info=exc)
-        return {
+        result = {
             "status": "error",
             "task_id": task_id,
             "error": _masked_unexpected_dict(exc),
         }
+
+    if payload.get("provider") != "gemini":
+        scope = scope_for_task_type(task_type)
+        model = payload.get("model") if isinstance(payload.get("model"), str) else None
+        if result.get("status") == "completed":
+            pool_manager.record_success(profile, scope, model=model)
+        else:
+            kind, reason = classify_pool_failure(result)
+            if kind is not None:
+                pool_manager.record_failure(profile, scope, kind, model=model, reason=reason)
+    return result
+
+
+def _candidate_payload(
+    base_payload: dict[str, Any],
+    *,
+    db_path: Path,
+    target_profile: str,
+    original_profile: str,
+    pool_active: bool,
+) -> dict[str, Any]:
+    """Copy ``base_payload`` and map ``project_id`` safely for ``target_profile``."""
+    cand = dict(base_payload)
+    orig_proj = cand.get("project_id")
+    orig_name = cand.get("project_name")
+    chosen_project, remapped = resolve_project_for_profile(
+        db_path=db_path,
+        target_profile=target_profile,
+        original_profile=original_profile,
+        original_project=orig_proj if isinstance(orig_proj, str) else None,
+        project_name=orig_name if isinstance(orig_name, str) else None,
+        pool_active=pool_active,
+    )
+    if chosen_project is not None:
+        cand["project_id"] = chosen_project
+    elif remapped:
+        cand.pop("project_id", None)
+    return cand
+
+
+_pool_rotation_eligible: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "gflow_mcp_pool_rotation_eligible",
+    default=False,
+)
+
+
+@contextlib.contextmanager
+def _pool_rotation_scope(enabled: bool):
+    """Enable multi-profile pool rotation for a generation call using the default profile."""
+    token = _pool_rotation_eligible.set(enabled)
+    try:
+        yield
+    finally:
+        _pool_rotation_eligible.reset(token)
+
+
+async def _run_generation_task(
+    *,
+    profile: str,
+    task_type: str,
+    payload: dict[str, Any],
+    wait: bool = True,
+) -> dict[str, Any]:
+    """Enqueue a generation task and either return handle immediately or wait for completion.
+
+    When called inside ``_pool_rotation_scope(True)`` and a multi-profile pool
+    is configured (``profile_pool`` in config.toml or ``GFLOW_CLI_PROFILE_POOL``),
+    eligible Flow requests rotate across healthy profiles and automatically fail
+    over on uncharged (``charged == "no"``) WAF/quota/auth errors.
+    """
+    visibility = _browser_visibility(payload.pop("browser_visibility", None))
+    if isinstance(visibility, dict):
+        return visibility
+    if visibility is not None:
+        payload["browser_visibility"] = visibility
+
+    allow_pool_rotation = _pool_rotation_eligible.get()
+    pool = active_pool_profiles(profile) if allow_pool_rotation else [profile]
+    pool_active = allow_pool_rotation and len(pool) >= 2 and can_rotate_payload(payload, task_type)
+    if not pool_active:
+        return await _execute_single_generation(
+            profile=profile,
+            task_type=task_type,
+            payload=payload,
+            wait=wait,
+        )
+
+    settings = get_settings()
+    db_path = settings.resolved_db_path()
+    scope = scope_for_task_type(task_type)
+    model = payload.get("model") if isinstance(payload.get("model"), str) else None
+    orig_project = payload.get("project_id") if isinstance(payload.get("project_id"), str) else None
+    preferred = project_owner_profile(db_path, orig_project) if orig_project else None
+
+    healthy, cooling = pool_manager.select_candidates(
+        pool,
+        scope,
+        model=model,
+        preferred_profile=preferred,
+        advance_round_robin=True,
+    )
+    if not healthy:
+        return all_cooling_error_envelope(cooling, scope=scope)
+
+    if not wait:
+        chosen = healthy[0]
+        cand_payload = _candidate_payload(
+            payload,
+            db_path=db_path,
+            target_profile=chosen,
+            original_profile=profile,
+            pool_active=True,
+        )
+        handle = await _execute_single_generation(
+            profile=chosen,
+            task_type=task_type,
+            payload=cand_payload,
+            wait=False,
+        )
+        handle["profile"] = chosen
+        return handle
+
+    failover_attempts: list[dict[str, Any]] = []
+    for candidate in healthy:
+        cand_payload = _candidate_payload(
+            payload,
+            db_path=db_path,
+            target_profile=candidate,
+            original_profile=profile,
+            pool_active=True,
+        )
+        result = await _execute_single_generation(
+            profile=candidate,
+            task_type=task_type,
+            payload=cand_payload,
+            wait=True,
+        )
+        if result.get("status") == "completed":
+            result["profile"] = candidate
+            if failover_attempts:
+                result["failover_attempts"] = failover_attempts
+            return result
+        kind, reason = classify_pool_failure(result)
+        if kind is None:
+            result["profile"] = candidate
+            if failover_attempts:
+                result["failover_attempts"] = failover_attempts
+            return result
+        failover_attempts.append(
+            {
+                "profile": candidate,
+                "kind": kind,
+                "reason": reason[:160],
+                "task_id": result.get("task_id"),
+            }
+        )
+        log.warning(
+            "mcp.pool.failover",
+            failed_profile=candidate,
+            kind=kind,
+            attempt=len(failover_attempts),
+            remaining_candidates=len(healthy) - len(failover_attempts),
+        )
+
+    _, updated_cooling = pool_manager.select_candidates(
+        pool,
+        scope,
+        model=model,
+        advance_round_robin=False,
+    )
+    return all_cooling_error_envelope(
+        updated_cooling,
+        scope=scope,
+        failover_attempts=failover_attempts,
+    )
 
 
 def _confine_to_output_dir(value: str) -> Path:
@@ -1295,10 +1497,16 @@ async def gflow_generate_video(  # NOSONAR
     payload["browser_visibility"] = browser_visibility
 
     # task_type matches the mode ("t2v", "i2v", "r2v")
-    result = await _run_generation_task(
-        profile=resolved_profile, task_type=mode, payload=payload, wait=wait
-    )
+    with _pool_rotation_scope(profile == _DEFAULT_PROFILE):
+        result = await _run_generation_task(
+            profile=resolved_profile,
+            task_type=mode,
+            payload=payload,
+            wait=wait,
+        )
 
+    actual_profile = result.get("profile") or resolved_profile
+    actual_project = result.get("flow_project_id") or project
     # Annotate the result with the original request parameters for context.
     result["params"] = {
         "prompt": prompt,
@@ -1314,9 +1522,9 @@ async def gflow_generate_video(  # NOSONAR
         "max_credits": max_credits,
         "tools": tools or [],
         "tool_specs": list(tool_specs),
-        "profile": resolved_profile,
+        "profile": actual_profile,
         "requested_profile": profile,
-        "project": project,
+        "project": actual_project,
         "project_name": project_name,
     }
     return result
@@ -2002,12 +2210,19 @@ async def gflow_auth_status(profile: str = _DEFAULT_PROFILE) -> dict[str, Any]:
             "wire": wire,
         }
     status = await verification.verify_flow_profile(auth_mod.profile_dir(resolved), source="mcp")
+    pool_extra: dict[str, Any] = {}
+    if configured_pool_names() or pool_manager.has_active_cooldowns([resolved]):
+        pool_profiles = active_pool_profiles(resolved)
+        pool_extra["pool"] = pool_manager.snapshot(
+            pool_profiles, db_path=get_settings().resolved_db_path()
+        )
     if status.authenticated:
         return {
             "status": "authenticated",
             "profile": resolved,
             "user_email": status.user_email,
             "wire": wire,
+            **pool_extra,
         }
     error = auth_status_error(status)
     if error is None:
@@ -2030,6 +2245,7 @@ async def gflow_auth_status(profile: str = _DEFAULT_PROFILE) -> dict[str, Any]:
         "profile": resolved,
         "error": error,
         "wire": wire,
+        **pool_extra,
     }
 
 

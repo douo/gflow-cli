@@ -156,6 +156,12 @@ _MCP_EXEMPT: dict[str, str] = {
     # credits read (e.g. a scheduled keep-alive over MCP).
     "auth renew": "reached over MCP as gflow_get_credits(refresh=true)",
     "auth use": "interactive session management",
+    "auth pool": "group default invoking auth pool status",
+    "auth pool status": "surfaced in gflow_auth_status().pool when pool/cooldowns are active",
+    "auth pool set": "operator account-pool config — agents must not alter profile pool",
+    "auth pool add": "operator account-pool config — agents must not alter profile pool",
+    "auth pool remove": "operator account-pool config — agents must not alter profile pool",
+    "auth pool clear": "operator account-pool config — agents must not alter profile pool",
     "mcp run": "the MCP server bootstrap itself",
     "mcp setup": "client-config generator for the MCP server itself",
     "serve": "HTTP/SSE service bootstrap",

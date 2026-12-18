@@ -480,6 +480,14 @@ class Settings(BaseSettings):
             "auto-pick the only profile present."
         ),
     )
+    profile_pool: str | None = Field(
+        default=None,
+        description=(
+            "Comma-separated list of profile names for cooldown-aware rotation "
+            "and automatic failover on uncharged WAF/quota rejections. "
+            "None = read profile_pool from config.toml (empty = single profile)."
+        ),
+    )
 
     # --- provider ---------------------------------------------------------
     provider: Provider = Provider.FLOW

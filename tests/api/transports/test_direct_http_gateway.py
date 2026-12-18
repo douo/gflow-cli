@@ -589,3 +589,34 @@ async def test_a_typed_error_after_send_is_logged_as_indeterminate(tmp_path: Pat
                     await attempt.send(client, _request())
                     raise WafRejectionError(detail="blocked", route="batchexecute:ogiZ0b")
     assert [e["rpcid"] for e in logs if e["event"] == "direct.indeterminate"] == ["ogiZ0b"]
+
+
+@pytest.mark.asyncio
+async def test_session_headers_emits_matching_chrome_client_hints(
+    tmp_path: Path,
+) -> None:
+    """Chrome Client Hints match the profile's Last Version without extra page.evaluate calls."""
+    (tmp_path / "Last Version").write_text("142.0.7444.59", encoding="utf-8")
+    page = _page()
+    page.evaluate = AsyncMock()
+
+    headers = await _session_headers(page, tmp_path)
+
+    page.evaluate.assert_not_awaited()
+    assert headers["cookie"] == "SID=sid-1"
+    assert headers["user-agent"].endswith("Chrome/142.0.0.0 Safari/537.36")
+    assert '"Google Chrome";v="142"' in headers["sec-ch-ua"]
+    assert headers["sec-ch-ua-mobile"] == "?0"
+    assert headers["sec-ch-ua-platform"] in ('"Linux"', '"Windows"', '"macOS"')
+
+
+@pytest.mark.asyncio
+async def test_session_headers_omits_client_hints_when_chrome_version_absent(
+    tmp_path: Path,
+) -> None:
+    """When Last Version is absent, cookies and default accept-language still work cleanly."""
+    page = _page()
+    headers = await _session_headers(page, tmp_path)
+    assert headers["cookie"] == "SID=sid-1"
+    assert headers["accept-language"] == "en-US,en;q=0.9"
+    assert "sec-ch-ua" not in headers
